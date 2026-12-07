@@ -4,7 +4,7 @@ import { imageFeatures } from '../../../shared/image-features';
 import { videoFeatures } from '../../../shared/video-features';
 import { isFeatureScene, sceneFeature, sceneVideoFeature, supportsScene, type StudioDestination, type StudioScene } from './creativeStudios';
 import type { loadGateway } from './gatewayClient';
-import { generationAccountPrompt, isOpenDesignProvider, isUnifiedCloudGateway, modelFamilyLabel, providerRank, providerReady, studioModelRank, withOpenDesignModels } from './imageMenuModels';
+import { generationAccountPrompt, isFreeAfterSignInImageModel, isOpenDesignProvider, isUnifiedCloudGateway, modelFamilyLabel, providerRank, providerReady, studioModelRank, withOpenDesignModels } from './imageMenuModels';
 
 /**
  * Resolves eligible models for Studio scenes and ordinary Assets library generation.
@@ -43,7 +43,9 @@ export function creationModels(
   // When nothing takes every reference, keep the list so the page can explain the limit instead of offering setup.
   const fitting = referenceCount >= 2 && modality === 'image' ? listed.filter(model => modelReferenceLimit(model) >= referenceCount) : listed;
   const compatible = fitting.length ? fitting : listed;
-  const available = compatible.filter(model => isModelRunnableOnProvider(model, providers));
+  const freeImageScene = scene?.id === 'text-to-image';
+  const available = compatible.filter(model => isModelRunnableOnProvider(model, providers)
+    || (freeImageScene && accountPrompt === 'upgrade' && model.provider === 'account' && providerReady(providers, model.provider) && isFreeAfterSignInImageModel(model)));
   const pinned = modelId ? compatible.find(model => model.id === modelId) : undefined;
   const capRecommended = activeCap && (activeCap.executor.kind === 'prompt-preset' || activeCap.executor.kind === 'dedicated-model')
     ? activeCap.executor.recommendedModel
@@ -51,10 +53,13 @@ export function creationModels(
   const recommendedId = capRecommended ?? (feature ? imageFeatures[feature].recommended : videoFeature ? videoFeatures[videoFeature].recommended : undefined);
   const recommended = (models: typeof listed) => recommendedId ? models.find(model => model.modelId === recommendedId) : undefined;
   const accountPreviews = accountPrompt ? compatible.filter(model => model.provider === 'account') : [];
+  const freeAccountPreview = freeImageScene && accountPrompt === 'upgrade'
+    ? accountPreviews.find(isFreeAfterSignInImageModel)
+    : undefined;
   const preferred = pinned ?? (modelId && !featureScene ? undefined
     : available.find(model => model.modelId === templateModelId) ?? recommended(available)
       ?? available.find(model => model.id === gateway?.status.routes[modality]) ?? available[0]
-      ?? accountPreviews.find(model => model.modelId === templateModelId) ?? recommended(accountPreviews) ?? accountPreviews[0]
+      ?? accountPreviews.find(model => model.modelId === templateModelId) ?? freeAccountPreview ?? recommended(accountPreviews) ?? accountPreviews[0]
       ?? (scene ? recommended(compatible) ?? compatible[0] : undefined));
   const selected = available.find(model => model.id === preferred?.id);
   const choices = scene ? compatible : available;

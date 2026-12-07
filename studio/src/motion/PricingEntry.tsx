@@ -25,6 +25,9 @@ export function PricingEntry({
   const campaign = useBlackFridayActive();
   // Signed in (any plan) the entry reads Upgrade; signed out, or while the account loads, it reads Pricing.
   const { account } = useAccountSummary();
+  if (layout === 'sidebar' && account?.state !== 'signed-in') {
+    return null;
+  }
   const label = t(account?.state === 'signed-in' ? 'Upgrade' : 'Pricing');
   const aria = campaign ? t('Pricing · Black Friday up to 50% off').replace(/^Pricing/, label) : label;
 

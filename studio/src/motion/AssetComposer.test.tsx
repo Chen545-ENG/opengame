@@ -989,22 +989,35 @@ it.each([
   for (const state of ['guest', 'locked'] as const) {
     await render(state);
     if (hasCodex) {
-      expect(picker('Provider').textContent).toBe('Codex');
-      expect(picker('Generation model').textContent).toContain('Codex Image');
+      if (sceneId === 'text-to-image' && state === 'locked') {
+        expect(picker('Provider').textContent).toBe('OpenDesign');
+        expect(picker('Generation model').textContent).toContain('Free');
+      } else {
+        expect(picker('Provider').textContent).toBe('Codex');
+        expect(picker('Generation model').textContent).toContain('Codex Image');
+      }
       expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.disabled).toBe(false);
       expect(container.querySelector('[data-generation-offer]')).toBeNull();
       await render(state, featureModels().accountGpt.id);
     }
     expect(container.querySelector('.om-creation-prompt-footer, .om-creation-save-note, .om-creation-billing')).toBeNull();
     expect(picker('Provider').querySelector('.om-picker-trigger-label')?.textContent).toBe('OpenDesign');
-    expect(picker('Generation model').textContent).toContain(state === 'guest' ? 'Plus and above' : 'Requires upgrade to Plus');
+    expect(picker('Generation model').textContent).toContain(
+      state === 'guest' ? 'Plus and above' : sceneId === 'text-to-image' ? 'Plus' : 'Requires upgrade to Plus',
+    );
     expect(container.querySelector('[data-generation-offer] button')?.textContent).toBe(state === 'guest' ? 'Sign in now' : 'Upgrade');
     const offer = container.querySelector(`[data-generation-offer="${state === 'guest' ? 'sign_in' : 'upgrade'}"]`)!;
     expect(offer.querySelector('h3')?.textContent)
       .toBe(modality === 'image' ? '7 days of unlimited flagship image generation' : 'Black Friday: up to 50% off your first year');
     const imageDetails = state === 'guest' ? 'Annual Pro & Max' : 'Annual Pro & Max · Up to 50% off';
     expect(offer.querySelector('p')?.textContent).toBe(modality === 'image' ? imageDetails : 'Enjoy this offer with Plus or higher');
-    expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.disabled).toBe(true);
+    const submitButton = container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!;
+    if (sceneId === 'text-to-image' && state === 'guest') {
+      expect(submitButton.disabled).toBe(false);
+      expect(submitButton.textContent).toContain('Sign in for free images');
+    } else {
+      expect(submitButton.disabled).toBe(true);
+    }
     await click(picker('Provider'));
     expect(optionNames()).toEqual(['OpenDesign', 'OpenDesign Cloud', ...(hasCodex ? ['Codex', 'fal.ai'] : [])]);
     await click(picker('Provider'));
@@ -2062,7 +2075,7 @@ it('unlocks live AMR-entitled account models like Magi-2 on Go in Cinema Studio 
   expect(container.querySelector('.om-creation-submit-button')!.hasAttribute('disabled')).toBe(true);
   await act(async () => root.unmount()); root = createRoot(container);
 
-  // Design Studio (image) has no entitled image model on Go and stays gated.
+  // Design Studio text-to-image unlocks configured Login Bonus free models while keeping paid models gated.
   await act(async () => root.render(<AssetComposer
     {...props}
     draft={{ modality: 'image', prompt: 'Porcelain cup', references: [] }}
@@ -2073,7 +2086,22 @@ it('unlocks live AMR-entitled account models like Magi-2 on Go in Cinema Studio 
       destination: mediaEditorDestination('text-to-image'),
     }}
   />));
-  expect(container.querySelector('button[aria-label="Generation model"]')!.textContent).toContain('Requires upgrade to Plus');
+  expect(container.querySelector('button[aria-label="Generation model"]')!.textContent).toContain('Free');
+  expect(container.querySelector('.om-creation-submit-button')!.hasAttribute('disabled')).toBe(false);
+  await act(async () => root.unmount()); root = createRoot(container);
+
+  // Non-free Design Studio image models remain gated on Go.
+  await act(async () => root.render(<AssetComposer
+    {...props}
+    draft={{ modality: 'image', prompt: 'Porcelain cup', references: [] }}
+    studio={{
+      catalog: { catalog: goCatalog, failed: false, retry: vi.fn() },
+      chooseModel: vi.fn(),
+      remember: vi.fn(),
+      destination: mediaEditorDestination('text-to-image', 'account:gpt-image-2.6-sunburst'),
+    }}
+  />));
+  expect(container.querySelector('button[aria-label="Generation model"]')!.textContent).toContain('Plus');
   expect(container.querySelector('.om-creation-submit-button')!.hasAttribute('disabled')).toBe(true);
 });
 
@@ -2142,7 +2170,13 @@ it.each(['guest', 'free'] as const)('shows interactive image and video generatio
   const settingsTrigger = container.querySelector<HTMLButtonElement>('.om-generation-summary')!;
   expect(settingsTrigger).toBeTruthy();
   expect(settingsTrigger.textContent).toBe('Quality medium');
-  expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.disabled).toBe(true);
+  const imageSubmitButton = container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!;
+  if (state === 'guest') {
+    expect(imageSubmitButton.disabled).toBe(false);
+    expect(imageSubmitButton.textContent).toContain('Sign in for free images');
+  } else {
+    expect(imageSubmitButton.disabled).toBe(false);
+  }
   await act(async () => settingsTrigger.click());
   const qualitySelect = document.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="Quality"]')!;
   expect(qualitySelect).toBeTruthy();
@@ -2154,7 +2188,7 @@ it.each(['guest', 'free'] as const)('shows interactive image and video generatio
   const imgUpdater = setImageDraft.mock.calls.at(-1)?.[0] as ((current: AssetDraft) => AssetDraft);
   const nextImageDraft = imgUpdater({ modality: 'image', prompt: 'Porcelain cup', references: [] });
   expect(nextImageDraft.parameters).toMatchObject({ quality: 'high' });
-  expect(nextImageDraft.model).toBeUndefined();
+  expect(nextImageDraft.model).toBe(state === 'guest' ? undefined : 'account:gpt-image-2.6-flare');
   expect(generate).not.toHaveBeenCalled();
 });
 

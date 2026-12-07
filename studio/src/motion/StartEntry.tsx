@@ -141,7 +141,7 @@ export function StartEntry({ account, trackingPage, openAccount }: { account: Ac
           render={
             <Button ref={triggerRef} variant="plain" type="button" className={styles.start} disabled={busy || syncing} onClick={event => void start(event)}>
               <RemixIcon className={styles.icon} name="sparkling-fill" size={14} />
-              <span>{t(syncing ? 'Finishing sign-in' : activationUrl ? 'Continue in browser' : authorizing ? 'Signing in…' : 'Get started')}</span>
+              <span>{t(syncing ? 'Finishing sign-in' : activationUrl ? 'Continue in browser' : authorizing ? 'Signing in…' : 'Sign in · Free images')}</span>
             </Button>
           }
         />
