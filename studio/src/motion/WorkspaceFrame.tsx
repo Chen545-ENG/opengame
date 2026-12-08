@@ -809,7 +809,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
               />
             )}
             <div className="motion-workspace">
-      {!hostChrome && (
+      {!hostChrome && (homeLandscape || narrow || !appSidebarOpen) && (
         <div
           className="om-app-floating-login-bonus"
           data-has-top-bar={(homeLandscape || showTopHeader || bfBannerVisible) || undefined}

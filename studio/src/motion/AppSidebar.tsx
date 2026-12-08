@@ -44,6 +44,7 @@ import { GitHubLink } from './GitHubLink';
 import { McpClientAvatar } from './McpClientAvatar';
 import { mcpClients, supportsLocalConnection, type McpClient } from './mcpClients';
 import { PricingEntry } from './PricingEntry';
+import { SidebarLoginBonusCard } from './SidebarLoginBonusCard';
 import type { SoundTabId } from './soundTabs';
 import { SuperAgentNavMenu } from './SuperAgentNavMenu';
 import { useMediaCatalog } from './useMediaCatalog';
@@ -1396,6 +1397,14 @@ export function AppSidebar({
         />
       </div>
 
+      {!inDrawer && (
+        <div className="om-app-sidebar-bonus" onPointerEnter={() => scheduleCloseFlyout(70)}>
+          <SidebarLoginBonusCard
+            trackingPage={trackingPage}
+            openAccount={() => navigateAndClose(() => openSettings('account'))}
+          />
+        </div>
+      )}
       {showPricing && (
         <div className="om-app-sidebar-upgrade" onPointerEnter={() => scheduleCloseFlyout(70)}>
           <PricingEntry trackingPage={trackingPage} layout="sidebar" />

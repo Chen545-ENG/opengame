@@ -18,7 +18,7 @@
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: var(--motion-space-24) var(--motion-space-16) var(--motion-space-16);
+  padding: var(--motion-space-24) var(--motion-space-10) var(--motion-space-16);
   border: 1px solid transparent;
   border-radius: var(--motion-radius-xl);
   background:
