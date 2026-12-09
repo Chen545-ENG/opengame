@@ -1413,6 +1413,15 @@ export function SuperAgentWorkspace({
         ? activeId
         : allIds.at(-1) ?? localIds.at(-1) ?? NEW_VIEWER_TAB_ID;
       setActiveTabId(current => (!switchedBetweenChats && previewArtifactIdsRef.current.has(current) ? current : initialActive));
+      const initialArtifact = artifacts.find(item => item.id === initialActive);
+      if (
+        next.messages.length === 0
+        && initialArtifact?.kind === 'motion-project'
+        && initialArtifact.projectId
+      ) {
+        setAutomaticallyOpenedMotionId(initialArtifact.id);
+        setViewerOpen(true);
+      }
     } else if (sig !== prev.sig || activeId !== prev.activeId) {
       const newIds = allIds.filter(id => !prev.artifactIds.includes(id) && !pendingPublicTrials.current.has(id));
       const activePresentedAt = activeId ? presentedById[activeId] : undefined;

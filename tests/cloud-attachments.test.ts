@@ -24,6 +24,7 @@ import { createPilotClient } from '../gateway/cloud/pilot/client.ts';
 import { CloudTurnError } from '../gateway/cloud/pilot/models.ts';
 import { createPilotSessions } from '../gateway/cloud/pilot/sessions.ts';
 import { loadLibrarySkills, loadSkillCards } from '../shared/library-skill-catalog.ts';
+import { sanitizeBrowserAnnotation } from '../shared/preview-bridge.ts';
 import { ATTACHMENT_MESSAGES, attachmentProjectRequestId, shelfAttachmentStore } from '../gateway/cloud/shelf/attachments.ts';
 import { setGameShelfForTesting, type ShelfClient } from '../gateway/cloud/shelf/client.ts';
 import { SuperAgentConversations, setConversationStores, uploadRelativePath } from '../gateway/super-agent.ts';
@@ -989,3 +990,77 @@ test('two conversations claiming one draft upload at once: one wins and the othe
     await replicaB.close();
   }
 }));
+
+test('motion-project attachments and motion editor annotations serialize for cloud Pilot turns', async () => {
+  const projectId = '11111111-1111-4111-8111-111111111111';
+  const motionAttachment: SuperAgentResourceAttachment = {
+    id: projectId,
+    kind: 'motion-project',
+    title: 'Launch Reel',
+  };
+  const motionAnnotation: SuperAgentResourceAttachment = {
+    id: 'motion-sel-1',
+    kind: 'browser-annotation',
+    title: 'Headline · 2.4s',
+    annotation: {
+      mode: 'motion-selection',
+      pageUrl: `/#project/${projectId}`,
+      pageTitle: 'Launch Reel',
+      artifactId: `motion:${projectId}`,
+      artifactKind: 'motion-project',
+      projectId,
+      compositionPath: 'scenes/intro.html',
+      timeSec: 2.4,
+      durationSec: 12,
+      timeRange: { start: 2.0, end: 4.5 },
+      comment: 'Make this headline brighter',
+      selectedElements: [
+        {
+          label: 'Headline',
+          tagName: 'h1',
+          selector: '#hero-title',
+          hfId: 'hf-1',
+          sourceFile: '/~t/om_gpt_secret123.sig456/scenes/intro.html?omBridge=tok_secret',
+          text: 'Config 2026 https://preview.example/~t/om_gpt_secret123.sig456/index.html?omBridge=tok_secret',
+        },
+      ],
+      timelineClips: [
+        {
+          id: 'clip-1',
+          label: 'Intro ?omBridge=tok_secret',
+          start: 0,
+          duration: 4.5,
+          track: 0,
+          kind: 'composition',
+          sourceFile: '/~t/om_gpt_secret123.sig456/scenes/intro.html?omBridge=tok_secret',
+          selector: '#clip-1[data-url="https://preview.example/~t/om_gpt_secret123.sig456/clip.mp4?omBridge=tok_secret"]',
+          src: 'https://preview.example/~t/om_gpt_secret123.sig456/assets/intro.mp4?omBridge=tok_secret',
+        },
+      ],
+    },
+  };
+  const sanitized = sanitizeBrowserAnnotation(motionAnnotation.annotation!);
+  assert.doesNotMatch(
+    JSON.stringify(sanitized.timelineClips),
+    /om_gpt_secret123|omBridge|tok_secret/,
+    'sanitizeBrowserAnnotation redacts timeline clip sourceFile, selector, and src',
+  );
+  const { text } = await handOver([motionAttachment, motionAnnotation], { projectId: 'game-p' });
+  const entries = parse(text);
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[0], {
+    type: 'motion-project',
+    studio: 'motion',
+    projectId,
+    title: 'Launch Reel',
+  });
+  assert.equal(entries[1].type, 'preview-annotation');
+  assert.equal(entries[1].studio, 'motion');
+  assert.equal(entries[1].projectId, projectId);
+  assert.equal(entries[1].compositionPath, 'scenes/intro.html');
+  assert.equal(entries[1].timeSec, 2.4);
+  assert.deepEqual(entries[1].timeRange, { start: 2.0, end: 4.5 });
+  assert.equal((entries[1].timelineClips as Array<{ id: string }>)[0].id, 'clip-1');
+  assert.equal((entries[1].selectedElements as Array<{ selector: string }>)[0].selector, '#hero-title');
+  assert.doesNotMatch(text, /om_gpt_secret123|omBridge|tok_secret/, 'Motion selection fields redact preview tokens');
+});
