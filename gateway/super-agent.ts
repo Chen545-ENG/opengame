@@ -3439,6 +3439,48 @@ export class SuperAgentConversations {
     return this.createChat(input, randomUUID(), evalSkillsVersion);
   }
 
+  /**
+   * Creates a conversation and starts its first turn in one request, so a first send that fails never leaves an
+   * empty conversation behind (OPEND-6641). Retrying with the same request IDs returns the conversation and turn
+   * the first attempt started. When the turn cannot start, the conversation is deleted if it still has no messages
+   * and no turn is running in it, and the turn's error is passed on.
+   */
+  async createAndStart(
+    input: NonNullable<Parameters<SuperAgentConversations['create']>[0]>,
+    turn: SuperAgentTurnInput,
+    runtime: SuperAgentRuntimeContext,
+  ): Promise<SuperAgentChat> {
+    // A malformed message fails before a conversation is written.
+    validateTurnInput(turn);
+    const created = await this.create(input);
+    try {
+      return await this.start(created.id, turn, runtime);
+    } catch (error) {
+      await this.removeIfUnstarted(created.id, runtime.pilotAccess);
+      throw error;
+    }
+  }
+
+  private async removeIfUnstarted(id: string, pilotAccess?: Pick<PilotAccess, 'discard'>): Promise<void> {
+    // An earlier attempt of the same request may still be starting this conversation's turn.
+    if (this.starting.has(id) || this.active.has(id) || this.preparing.has(id)) return;
+    const chat = await this.readChat(id, false).catch(error => {
+      // Another attempt of the same request may already have removed it.
+      if ((error as Error).message !== 'CONVERSATION_NOT_FOUND') {
+        console.warn(`[super-agent] Kept conversation ${id} after its first turn failed: it could not be read:`, error);
+      }
+      return null;
+    });
+    if (!chat || chat.messages.length || chat.queuedMessages?.length) return;
+    if (await this.turns.heldElsewhere(id).catch(() => true)) {
+      console.warn(`[super-agent] Kept conversation ${id} after its first turn failed: another process may be starting it`);
+      return;
+    }
+    await this.remove(id, pilotAccess).catch(error => {
+      console.warn(`[super-agent] Could not remove conversation ${id} after its first turn failed:`, error);
+    });
+  }
+
   private async createChat(
     input: NonNullable<Parameters<SuperAgentConversations['create']>[0]>,
     id: string,

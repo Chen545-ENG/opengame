@@ -392,11 +392,28 @@ export async function createSuperAgentChat(body: {
   permissionMode?: SuperAgentPermissionMode;
   /** Creating again with the same ID returns the same conversation. */
   requestId?: string;
+  /**
+   * The first message, started in the same request. If it cannot start, the conversation is not kept and the
+   * request fails with the turn's error (OPEND-6641).
+   */
+  turn?: SuperAgentTurnInput;
 } = {}) {
   invalidateChatListCache();
-  const res = await saRequest<{ conversation: SuperAgentChat }>('/chats', 'POST', body);
+  let res: { conversation: SuperAgentChat; turnStarted?: boolean };
+  try {
+    res = await saRequest<{ conversation: SuperAgentChat; turnStarted?: boolean }>('/chats', 'POST', body);
+  } catch (error) {
+    // Another tab may have listed the conversation before the server removed it.
+    invalidateChatListCache();
+    throw error;
+  }
   if (res?.conversation) seedCachedSuperAgentChat(res.conversation);
-  return res;
+  // A server from before OPEND-6641 (still serving during a rolling deploy) creates the conversation and ignores
+  // the message: start it the old way.
+  if (body.turn && res?.conversation && !res.turnStarted) {
+    return { conversation: (await startSuperAgentTurn(res.conversation.id, body.turn)).conversation };
+  }
+  return { conversation: res.conversation };
 }
 
 export async function getSuperAgentChat(id: string, { fresh = false }: { fresh?: boolean } = {}) {
