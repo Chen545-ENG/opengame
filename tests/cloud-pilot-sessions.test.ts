@@ -183,6 +183,13 @@ async function rejectsWith(promise: Promise<unknown>, code: string) {
 }
 
 describe('Pilot session management', () => {
+  it('does not ask Pilot for a session when the request ID could not be stored (OPEND-6664)', async () => {
+    const saveFailed = Object.assign(new Error('The conversation could not be saved.'), { code: 'CONVERSATION_SAVE_FAILED' });
+    const { pilot, chat, sessions } = setup({ record: async () => { throw saveFailed; } });
+    await assert.rejects(sessions.ensureSession(userTurn(chat, 'm1', 'Make a snake game', 'game-a')), saveFailed);
+    assert.equal(pilot.calls.length, 0);
+  });
+
   it('creates a session on the first turn and reuses it on the next', async () => {
     const { pilot, chat, sessions, logs } = setup();
     const first = await sessions.ensureSession(userTurn(chat, 'm1', 'Make a snake game', 'game-a'));

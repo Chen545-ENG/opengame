@@ -350,6 +350,10 @@ interface ActiveSuperAgentChat {
   deleted?: boolean;
   timer: NodeJS.Timeout;
   writes: Promise<unknown>;
+  /** Set while stop() saves how the turn ended; the turn's hold is still renewed. */
+  savingEnd?: boolean;
+  /** The hold renewals in flight, which stop() lets finish before letting go of the hold. */
+  renewal?: Promise<void>;
   persistTimer?: NodeJS.Timeout;
   persistDirty?: boolean;
   inFlightTools: Set<Promise<unknown>>;
@@ -2446,6 +2450,18 @@ function normalizePreferences(record: Record<string, unknown> | null): SuperAgen
 const TURN_HELD_ELSEWHERE = 'This task is running in another window. Control it from that window or wait until it finishes.';
 /** How many times a change to a conversation is applied when other requests keep saving it first. */
 const CHAT_SAVE_ATTEMPTS = 5;
+/** How a queued save of a running turn ended. */
+type TurnSaveResult = 'saved' | 'released' | 'failed';
+/** Attempts at saving a running turn's conversation before the failure is reported, and the first retry's delay. */
+const TURN_SAVE_ATTEMPTS = 4;
+const TURN_SAVE_RETRY_MS = 250;
+const TURN_END_NOT_SAVED = 'The result of this turn could not be saved. Send the message again.';
+/** Ends a turn's work here once its saves were released; the turn is already being let go, so it is never shown. */
+const TURN_NO_LONGER_HERE = 'This task no longer runs here: another process took it over or its conversation was deleted.';
+
+function conversationSaveFailed(): CloudTurnError {
+  return new CloudTurnError(503, 'CONVERSATION_SAVE_FAILED', 'The conversation could not be saved. Try again in a moment.');
+}
 
 /** A conversation as the store had it at a version: what a running turn merges another process's changes against. */
 interface StoredChatBase {
@@ -2678,6 +2694,8 @@ export class SuperAgentConversations {
     pilotSessions?: PilotSessions;
     /** How long Stop waits for Pilot's answer; defaults to `PILOT_STOP_CONFIRM_MS`. */
     pilotStopConfirmMs?: number;
+    /** The first delay before a failed conversation save of a running turn is retried; tests shorten it. */
+    turnSaveRetryMs?: number;
   };
 
   constructor(store: WorkspaceStore, options: SuperAgentConversations['options'] = {}) {
@@ -2831,7 +2849,13 @@ export class SuperAgentConversations {
   private async renewHolds(): Promise<void> {
     const renewals: Promise<unknown>[] = [];
     for (const [id, active] of this.active) {
-      if (!active.stopped && !active.deleted) renewals.push(this.renewHold(id, active));
+      if ((!active.stopped || active.savingEnd) && !active.deleted) {
+        const renewal = this.renewHold(id, active);
+        // A store slower than the heartbeat leaves earlier renewals in flight; stop() waits for all of them.
+        const earlier = active.renewal;
+        active.renewal = earlier ? Promise.allSettled([earlier, renewal]).then(() => {}) : renewal;
+        renewals.push(renewal);
+      }
     }
     // A hold lost while preparing is found when the turn's grant is saved or the turn is created, which then fail.
     for (const id of this.preparing) {
@@ -3197,7 +3221,12 @@ export class SuperAgentConversations {
       }
       if (changed === false) return live ? structuredClone(live.chat) : chat;
       if (live) {
-        if (!(await this.persist(live, true)) && !live.deleted) return structuredClone(live.chat);
+        // A change the running turn could not save yet stays with the turn, whose next save stores it; the turn is
+        // not shown as finished before its end is stored.
+        const saved = await this.persist(live, true);
+        // An ending turn saves nothing more, so a change it could not save is lost.
+        if (saved === 'failed' && live.stopped) throw conversationSaveFailed();
+        if (saved !== 'released' && !live.deleted) return structuredClone(live.chat);
         fromStore = true;
         continue;
       }
@@ -4406,28 +4435,83 @@ export class SuperAgentConversations {
 
   /**
    * Saves the turn's conversation after the saves queued before; the conversation is copied when its save starts,
-   * so it has what earlier saves merged in. Resolves to true when the turn no longer saves here: another process
-   * took it over, or the conversation was deleted.
+   * so it has what earlier saves merged in. Resolves to 'released' when the turn no longer saves here (another
+   * process took it over, or the conversation was deleted) and to 'failed' when the store kept rejecting the save.
+   * It never rejects, so saves queued after it and saves nobody awaits keep working.
    */
-  private enqueuePersistWrite(active: ActiveSuperAgentChat): Promise<unknown> {
-    if (active.deleted) return active.writes;
+  private enqueuePersistWrite(active: ActiveSuperAgentChat): Promise<TurnSaveResult> {
+    if (active.deleted) return active.writes.then(() => 'released' as const, () => 'released' as const);
     const next = active.writes
       .catch(() => {})
-      .then(async () => {
-        if (active.deleted) return true;
-        trimChatArtifacts(active.chat);
-        return this.saveTurnChat(active, structuredClone(active.chat));
-      })
-      .catch(error => {
-        console.error(`[super-agent] Failed to persist chat ${active.chat.id}:`, error instanceof Error ? error.message : error);
-        return false;
-      });
+      .then(() => this.saveTurnWithRetry(active));
     active.writes = next;
     return next;
   }
 
-  private persist(active: ActiveSuperAgentChat, immediate = false) {
-    if (active.deleted) return active.writes;
+  /** Saves the turn's conversation, retrying with a growing delay when the store fails. */
+  private async saveTurnWithRetry(active: ActiveSuperAgentChat): Promise<TurnSaveResult> {
+    for (let attempt = 1; ; attempt += 1) {
+      if (active.deleted) return 'released';
+      trimChatArtifacts(active.chat);
+      try {
+        return (await this.saveTurnChat(active, structuredClone(active.chat))) ? 'released' : 'saved';
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // Conflicts are retried by saveTurnChat; only a failing store is retried here.
+        if (message === CHAT_SAVE_CONFLICT || attempt >= TURN_SAVE_ATTEMPTS) {
+          console.error(`[super-agent] Failed to persist chat ${active.chat.id}:`, message);
+          return 'failed';
+        }
+        console.warn('[super-agent] Retrying a failed conversation save', { chatId: active.chat.id, attempt, error: message });
+        await delay((this.options.turnSaveRetryMs ?? TURN_SAVE_RETRY_MS) * 2 ** (attempt - 1));
+      }
+    }
+  }
+
+  /**
+   * Saves the turn's conversation now; throws unless it was stored, so what depends on it is not done. A save that
+   * was released (another process holds the turn, or the conversation was deleted) is not stored either: the turn is
+   * being let go, and Pilot must not be sent what this process no longer records.
+   */
+  private async persistOrThrow(active: ActiveSuperAgentChat): Promise<void> {
+    const saved = await this.persist(active, true);
+    if (saved === 'failed') throw conversationSaveFailed();
+    if (saved === 'released') throw new Error(TURN_NO_LONGER_HERE);
+  }
+
+  /**
+   * Saves how a turn ended, then shows it. When the end cannot be stored, the turn is shown as failed rather than
+   * finished, and the stored conversation still says it is running. A cloud turn whose input is recorded there is
+   * picked up by the next request for the conversation, which asks Pilot how the input ended and stores that result;
+   * any other turn is shown as interrupted when the conversation is read.
+   */
+  private async saveTurnEnd(active: ActiveSuperAgentChat): Promise<void> {
+    const id = active.chat.id;
+    clearTimeout(this.emitTimers.get(id));
+    this.emitTimers.delete(id);
+    active.chat.updatedAt = Date.now();
+    // The hold is renewed while the end is saved, so a slow store does not let another process pick the turn up.
+    active.savingEnd = true;
+    let saved: TurnSaveResult;
+    try {
+      saved = await this.enqueuePersistWrite(active);
+    } finally {
+      active.savingEnd = false;
+    }
+    // Another process holds the turn now, or the conversation was deleted: what it shows is not this process's to say.
+    if (saved === 'released') return;
+    if (saved === 'failed') {
+      active.chat.state = 'failed';
+      active.chat.error = TURN_END_NOT_SAVED;
+      active.chat.errorCode = undefined;
+    }
+    this.scheduleNotify(active, true);
+  }
+
+  private persist(active: ActiveSuperAgentChat, immediate: true): Promise<TurnSaveResult>;
+  private persist(active: ActiveSuperAgentChat, immediate?: boolean): Promise<unknown>;
+  private persist(active: ActiveSuperAgentChat, immediate = false): Promise<unknown> {
+    if (active.deleted) return immediate ? this.enqueuePersistWrite(active) : active.writes;
     active.chat.updatedAt = Date.now();
     this.scheduleNotify(active, immediate);
     if (immediate) {
@@ -6610,6 +6694,7 @@ export class SuperAgentConversations {
     const makeSessions = (grant?: PilotGrantLease) => createPilotSessions({
       workspaceDir: this.store.directory,
       persist: turn => this.persist(turn as ActiveSuperAgentChat, true),
+      record: turn => this.persistOrThrow(turn as ActiveSuperAgentChat),
       ...(grant ? { client: () => grant.client } : {}),
       skills: configuredPilotSkills(),
       mcpUrl: pilotMcpUrl(),
@@ -6627,6 +6712,7 @@ export class SuperAgentConversations {
       sessions: this.pilotSessionsFor(active),
       readGame: gameId => gameProjectsFor(this.store.directory).get(gameId),
       persist: () => this.persist(active, true),
+      record: () => this.persistOrThrow(active),
       signal: active.abortController!.signal,
       onEvent: this.runEventHandler(active, runtime).handle,
       ...(active.pilotAttachments ? { attachments: active.pilotAttachments } : {}),
@@ -10843,9 +10929,7 @@ export class SuperAgentConversations {
       && !options?.skipAutoDequeue;
     const runtimeCtx = active.runtime;
     try {
-      if (!active.deleted) {
-        await this.persist(active, true);
-      }
+      if (!active.deleted) await this.saveTurnEnd(active);
     } finally {
       await Promise.all([rpcClosePromise, revocation]);
       if (active.rpc && active.rpc !== initialRpc) {
@@ -10859,6 +10943,8 @@ export class SuperAgentConversations {
       // Saves queued after the last one, such as a change made as the turn ended, are kept before letting go.
       await active.writes.catch(() => {});
       if (releaseControl) await releaseControl().catch(() => {});
+      // A renewal still in flight would hold the turn again after it was let go.
+      await active.renewal?.catch(() => {});
       await this.turns.release(id, active.holdToken).catch(() => {});
       active.finish();
     }

@@ -163,8 +163,13 @@ export class PilotSessionError extends Error {
 export type PilotSessionsDeps = {
   /** Workspace data directory; its game store decides which games belong to the caller. */
   workspaceDir: string;
-  /** Writes the conversation record and resolves once it is durable. */
+  /** Writes the conversation record. A failed write is retried with the record's next write. */
   persist(turn: PilotTurn): Promise<unknown>;
+  /**
+   * Writes what must be stored before Pilot is asked to create a session, and throws when it could not be stored, so a
+   * lost answer can still be retried with the same request ID. Defaults to `persist`.
+   */
+  record?(turn: PilotTurn): Promise<void>;
   /** The Pilot client, or null when Pilot is not configured. Defaults to the process-wide client. */
   client?: () => PilotSessionsClient | null;
   /** The conversation project table; the one bound to `workspaceDir` by default (OPEND-6489). */
@@ -463,7 +468,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
       // Record the request before calling Pilot, so a lost answer is retried with the same ID.
       chat.threadId = undefined;
       chat.remote = { ...chat.remote, session: record };
-      await deps.persist(turn);
+      await (deps.record ? deps.record(turn) : deps.persist(turn));
       try {
         deadline.throwIfAborted();
         const { sessionId } = await observePilotRequest('create_session', () =>
