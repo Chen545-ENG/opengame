@@ -337,7 +337,7 @@ export function CreationModelPicker({ models, providers, selected, providerHeadi
     const chosen = model.id === selected?.id, badge = imageModelBadge(model);
     const locked = isLockedAccountModel(model);
     const rowAccountBadge = locked && lockedLabel
-      ? <span className="om-picker-option-lock" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           <RemixIcon name="lock-line" size={13} />
           <AccountOfferBadge label={lockedLabel} appearance="compact" />
         </span>
