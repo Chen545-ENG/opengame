@@ -13,7 +13,7 @@ import {
   parseTracertEndpoint,
   parseTracertSpmA,
 } from '../../shared/tracking-runtime-config.ts';
-import { resolveTrackingEnvironmentGate } from '../../tracking/v2/ingest-helpers.ts';
+import { parseProdHostList, resolveTrackingEnvironmentGate } from '../../tracking/v2/ingest-helpers.ts';
 import { cloudTrackingLockReason } from '../cloud-tracking.ts';
 
 const booleanEnv = z.preprocess((value) => {
@@ -365,15 +365,16 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const trackingFlag = (runtimeVars.get('trackingEnabled') ?? '').toLowerCase();
   const posthogToken = runtimeVars.get('posthogToken') || runtimeVars.get('posthogKey') || '';
   const trackingLockedOff = cloudTrackingLockReason(env) !== null;
-  const hasTrackingSink =
-    !trackingLockedOff &&
-    (Boolean(config.APP_TRACERT_SPM_A) ||
-      ((trackingFlag === '1' || trackingFlag === 'true') && Boolean(posthogToken)));
+  const posthogRequested =
+    !trackingLockedOff && (trackingFlag === '1' || trackingFlag === 'true') && Boolean(posthogToken);
+  const hasTrackingSink = !trackingLockedOff && (Boolean(config.APP_TRACERT_SPM_A) || posthogRequested);
   const envGate = resolveTrackingEnvironmentGate({
     rawTrackingEnv: config.APP_TRACKING_ENV ?? runtimeVars.raw('trackingEnv'),
     nodeEnv: config.NODE_ENV,
+    publicOrigin: runtimeVars.raw('publicOrigin'),
+    prodHostAllowlist: parseProdHostList(config.APP_TRACKING_PROD_HOSTS),
     hasAnySinkConfigured: hasTrackingSink,
-    activeApiKey: posthogToken || undefined,
+    activeApiKey: posthogRequested ? posthogToken : undefined,
     prodApiKey: config.APP_TRACKING_PROD_API_KEY,
     nonProdApiKey: config.APP_TRACKING_NONPROD_API_KEY,
   });

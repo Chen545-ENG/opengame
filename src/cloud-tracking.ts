@@ -55,11 +55,11 @@ import type {
   V2WorkUsableReachedProps,
 } from '../tracking/v2/contract.ts';
 import {
-  DEFAULT_PROD_HOST_ALLOWLIST,
   InternalPrincipalsMatcher,
   ProdHostAllowlistGate,
   extractCoarseGeoFromHeaders,
   parseClientUserAgent,
+  parseProdHostList,
   resolveTrackingEnvironmentGate,
   type UnknownHostSummary,
 } from '../tracking/v2/ingest-helpers.ts';
@@ -118,6 +118,7 @@ export interface CloudTrackingOptions {
   readonly internalPrincipals?: InternalPrincipalsMatcher;
   readonly prodHostAllowlist?: readonly string[];
   readonly onUnregisteredEnv?: (rawEnv: string) => void;
+  readonly onInferredTestOrigin?: (hostname: string) => void;
   readonly onDroppedEvent?: (reason: string, detail?: unknown) => void;
 }
 
@@ -304,15 +305,6 @@ function toIsoTimestamp(value: Date | string | undefined, fallback: Date): strin
   return Number.isFinite(date.getTime()) ? date.toISOString() : fallback.toISOString();
 }
 
-function parseProdHostList(raw: string | undefined): readonly string[] {
-  if (!raw?.trim()) return DEFAULT_PROD_HOST_ALLOWLIST;
-  const extras = raw
-    .split(',')
-    .map((h) => h.trim())
-    .filter(Boolean);
-  return [...DEFAULT_PROD_HOST_ALLOWLIST, ...extras];
-}
-
 function stripUndefined(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -362,17 +354,31 @@ export function createCloudTracking(
     (flag === '1' || flag === 'true') && /^phc_[A-Za-z0-9_]+$/.test(token) && isValidPosthogHost(host);
   const tracertRequested = Boolean(vars.raw('tracertSpmA')?.trim());
 
+  const prodHostAllowlist = options.prodHostAllowlist ?? parseProdHostList(env.APP_TRACKING_PROD_HOSTS);
+
   const envGate = resolveTrackingEnvironmentGate({
     rawTrackingEnv: vars.raw('trackingEnv'),
     nodeEnv: env.NODE_ENV,
+    publicOrigin: vars.raw('publicOrigin'),
+    prodHostAllowlist,
     hasAnySinkConfigured: posthogRequested || tracertRequested,
-    activeApiKey: token || undefined,
+    activeApiKey: posthogRequested ? token : undefined,
     prodApiKey: env.APP_TRACKING_PROD_API_KEY,
     nonProdApiKey: env.APP_TRACKING_NONPROD_API_KEY,
     onUnregisteredEnv: (rawEnv) => {
       options.onUnregisteredEnv?.(rawEnv);
       if (!options.onUnregisteredEnv) {
         console.error(`[tracking-v2] ALERT: unregistered APP_TRACKING_ENV="${rawEnv}"`);
+      }
+    },
+    onInferredTestOrigin: (hostname) => {
+      options.onInferredTestOrigin?.(hostname);
+      if (!options.onInferredTestOrigin) {
+        console.warn(
+          `[tracking-v2] WARNING: APP_TRACKING_ENV is unset in a production container and APP_PUBLIC_ORIGIN host "${hostname}" ` +
+            'is not an allowlisted production host; inferring env="test". Add it to APP_TRACKING_PROD_HOSTS ' +
+            'or set APP_TRACKING_ENV=production if this is a custom production domain.',
+        );
       }
     },
   });
@@ -421,9 +427,7 @@ export function createCloudTracking(
 
   const posthogFetch = options.posthogFetch ?? globalThis.fetch;
   const posthogUrl = `${host.replace(/\/+$/, '')}/batch/`;
-  const hostGate = new ProdHostAllowlistGate(
-    options.prodHostAllowlist ?? parseProdHostList(env.APP_TRACKING_PROD_HOSTS),
-  );
+  const hostGate = new ProdHostAllowlistGate(prodHostAllowlist);
 
   let principalsMatcher = options.internalPrincipals ?? new InternalPrincipalsMatcher();
   if (!options.internalPrincipals) {
