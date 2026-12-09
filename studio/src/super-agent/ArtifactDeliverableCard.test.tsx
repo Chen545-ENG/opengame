@@ -927,4 +927,119 @@ describe('ArtifactDeliverableCard', () => {
     act(() => third.root.unmount());
     third.container.remove();
   });
+
+  it('isolates V1 and V2 historical game delivery cards across Preview, Export ZIP, Publish, and Share (SA-09)', async () => {
+    setCachedCloudDisklessMode(true);
+    const v1: SuperAgentArtifact = {
+      id: 'game:g-sa09@18',
+      kind: 'game-project',
+      title: 'Neon Runner',
+      subtitle: 'Arcade',
+      projectId: 'g-sa09',
+      revision: '2026-12-09T01:00:00.000Z',
+      playableRevision: '18',
+      url: '/motion-api/games/g-sa09/play/index.html?revision=18',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const v2: SuperAgentArtifact = {
+      id: 'game:g-sa09@19',
+      kind: 'game-project',
+      title: 'Neon Runner',
+      subtitle: 'Arcade',
+      projectId: 'g-sa09',
+      revision: '2026-12-09T02:00:00.000Z',
+      playableRevision: '19',
+      url: '/motion-api/games/g-sa09/play/index.html?revision=19',
+      createdAt: 3,
+      updatedAt: 4,
+    };
+
+    const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      requests.push({ url, method, body });
+      if (url.startsWith('/cloud-api/games/g-sa09/export')) {
+        return new Response(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/zip',
+            'Content-Disposition': 'attachment; filename="neon-runner.zip"',
+          },
+        });
+      }
+      if (url.startsWith('/motion-api/web-publish/game/g-sa09') && method === 'GET') {
+        return new Response(JSON.stringify({
+          active: null,
+          publications: [],
+          accountSignedIn: true,
+          freshness: 'unknown',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.startsWith('/motion-api/web-publish/game/g-sa09') && method === 'POST') {
+        const publication = {
+          url: 'https://preview.games.test/share/game/neon-v1/index.html',
+          status: 'published',
+          filePath: 'index.html',
+          sourceRevision: body?.revision ?? '18',
+        };
+        return new Response(JSON.stringify({
+          publication,
+          deployment: publication,
+          url: publication.url,
+          updated: true,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-sa09-zip');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    const onOpenArtifactId = vi.fn();
+    const cardV1 = renderCard(v1, { chatId: 'chat-sa09', isActiveInViewer: true, onOpenArtifactId });
+    const cardV2 = renderCard(v2, { chatId: 'chat-sa09', isActiveInViewer: false, onOpenArtifactId });
+    await flush();
+
+    // Only V1 is marked active in viewer
+    expect(cardV1.container.querySelector('.om-sa-deliverable-btn[data-primary]')?.textContent).toContain('Playing in Viewer');
+    expect(cardV2.container.querySelector('.om-sa-deliverable-btn[data-primary]')?.textContent).toContain('Play');
+
+    // Clicking V1 vs V2 opens distinct per-revision artifact IDs
+    await act(async () => cardV1.container.querySelector<HTMLButtonElement>('.om-sa-deliverable-btn[data-primary]')!.click());
+    await act(async () => cardV2.container.querySelector<HTMLButtonElement>('.om-sa-deliverable-btn[data-primary]')!.click());
+    expect(onOpenArtifactId).toHaveBeenNthCalledWith(1, 'game:g-sa09@18');
+    expect(onOpenArtifactId).toHaveBeenNthCalledWith(2, 'game:g-sa09@19');
+
+    // Export ZIP pins to each card's own Shelf revision
+    const exportV1 = [...cardV1.container.querySelectorAll<HTMLButtonElement>('.om-sa-deliverable-btn')]
+      .find(btn => btn.textContent?.includes('Export ZIP'))!;
+    const exportV2 = [...cardV2.container.querySelectorAll<HTMLButtonElement>('.om-sa-deliverable-btn')]
+      .find(btn => btn.textContent?.includes('Export ZIP'))!;
+    await act(async () => exportV1.click());
+    await flush();
+    await act(async () => exportV2.click());
+    await flush();
+    expect(requests.map(r => r.url)).toContain('/cloud-api/games/g-sa09/export?revision=18');
+    expect(requests.map(r => r.url)).toContain('/cloud-api/games/g-sa09/export?revision=19');
+
+    // Publish opens a session scoped to V1's artifactId & revision without pressing V2
+    const publishV1 = cardV1.container.querySelector<HTMLButtonElement>('.om-sa-deliverable-publish-btn')!;
+    const publishV2 = cardV2.container.querySelector<HTMLButtonElement>('.om-sa-deliverable-publish-btn')!;
+    await act(async () => publishV1.click());
+    await flush();
+    expect(publishV1.getAttribute('aria-pressed')).toBe('true');
+    expect(publishV2.getAttribute('aria-pressed')).toBe('false');
+    expect(gamePublishSessionFor('game:g-sa09@18')?.revision).toBe('18');
+    expect(gamePublishSessionFor('game:g-sa09@18')?.link?.revision).toBe('18');
+    expect(gamePublishSessionFor('game:g-sa09@19')).toBeUndefined();
+
+    act(() => {
+      cardV1.root.unmount();
+      cardV2.root.unmount();
+    });
+    cardV1.container.remove();
+    cardV2.container.remove();
+  });
 });

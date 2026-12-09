@@ -2093,7 +2093,7 @@ function resolveUserMessageAttachments(
     if (projectPrefix) {
       const matchesChatArtifact = chat.artifacts.some(
         artifact => artifact.kind === att.kind
-          && (artifact.projectId === att.id || artifact.id === `${projectPrefix}${att.id}`),
+          && (artifact.projectId === att.id || artifact.id === `${projectPrefix}${att.id}` || artifact.id.startsWith(`${projectPrefix}${att.id}@`)),
       );
       if (matchesChatArtifact) continue;
     }

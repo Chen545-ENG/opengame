@@ -680,6 +680,7 @@ export function ArtifactDeliverableCard({
           targetId={cloudTarget.targetId}
           embedUrl={cloudTarget.embedUrl}
           revision={cloudTarget.revision}
+          pinRevision={Boolean(cloudTarget.revision)}
           filePath={cloudTarget.filePath}
           title={artifact.title}
           revisionKey={artifact.revision ?? String(artifact.updatedAt)}

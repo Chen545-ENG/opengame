@@ -2925,7 +2925,7 @@ export function ConversationStream({
             // The note follows the game in the viewer; with none on screen it keeps the last game this
             // conversation showed, so a hand-off does not vanish when the viewer closes. Its buttons act
             // on that game, never on whatever else the viewer holds.
-            const gameIdOf = (item?: SuperAgentArtifact) => item?.kind === 'game-project' ? item.projectId || item.id.replace(/^game:/, '') : null;
+            const gameIdOf = (item?: SuperAgentArtifact) => item?.kind === 'game-project' ? item.projectId || item.id.replace(/^game:/, '').split('@')[0] : null;
             const shown = activeArtifacts?.find(item => item.id === activeViewerArtifactId);
             const chatKey = displayChat.id;
             const shownGameId = gameIdOf(shown);

@@ -1223,7 +1223,7 @@ export interface GameFeedPaneBridge {
 }
 
 function matchCurrentFeedGame(artifact: SuperAgentArtifact, game?: GameCard | null) {
-  if (!game || (game.id !== artifact.projectId && artifact.id !== `game:${game.id}`)) return null;
+  if (!game || (game.id !== artifact.projectId && artifact.id !== `game:${game.id}` && !artifact.id.startsWith(`game:${game.id}@`))) return null;
   const publication = gameTrialPublication(artifact.url);
   return !publication || game.templatePublicationId === publication ? game : null;
 }
@@ -3029,7 +3029,7 @@ export function ArtifactBrowserPane({
     bundledMatch?.multiplayer || gameMeta?.multiplayer || isMultiplayerGameArtifact(activeArtifact)
   ));
   const activeGameId = activeArtifact?.kind === 'game-project'
-    ? (activeArtifact.projectId || (activeArtifact.id.startsWith('game:') ? activeArtifact.id.slice('game:'.length) : activeArtifact.id))
+    ? (activeArtifact.projectId || (activeArtifact.id.startsWith('game:') ? activeArtifact.id.slice('game:'.length).split('@')[0] : activeArtifact.id))
     : '';
   const isPlayOnlyExternalGame = Boolean(activeGameId && isExternalEmbedRemixBlocked(activeGameId));
   const trialPin = requestedPublication
@@ -3947,6 +3947,7 @@ export function ArtifactBrowserPane({
       targetId={activeArtifact.kind === 'game-project' ? gameCloudTarget!.targetId : activeArtifact.projectId!}
       embedUrl={gameCloudTarget?.embedUrl}
       revision={gameCloudTarget?.revision}
+      pinRevision={Boolean(gameCloudTarget?.revision)}
       filePath={activeArtifact.kind === 'game-project' ? gameCloudTarget?.filePath : activeArtifact.entry}
       title={activeArtifact.title}
       triggerClassName={hasTrialActionRail ? 'om-gf-action-btn' : 'om-sa-share-trigger'}

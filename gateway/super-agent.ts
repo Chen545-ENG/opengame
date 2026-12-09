@@ -399,6 +399,7 @@ interface ActiveSuperAgentChat {
   touchedMotionIds?: Set<string>;
   writtenGameCodeIds?: Set<string>;
   wroteGameFilesIds?: Set<string>;
+  deliveredGameRevisions?: Map<string, string>;
   carriedDraftGameId?: string;
   initialGameFingerprints?: Map<string, string>;
   liveMediaJobs?: Map<string, SuperAgentLiveMediaJob>;
@@ -5898,7 +5899,9 @@ export class SuperAgentConversations {
       if (priorGameAttachments.length > 0) {
         const games = gameProjectsFor(this.store.directory);
         for (const candidate of priorGameAttachments) {
-          const artifact = active.chat.artifacts.find(item => item.id === `game:${candidate.id}`);
+          const artifact = [...active.chat.artifacts]
+            .reverse()
+            .find(item => item.kind === 'game-project' && (item.projectId === candidate.id || item.id === `game:${candidate.id}`));
           if (artifact && (artifact.buildPhase === 'ready' || artifact.buildPhase === 'playable_preview')) continue;
           const card = await games.get(candidate.id).catch(() => null);
           if (card && card.source === 'mine' && (card.status === 'draft' || card.status === 'building')) {
@@ -6784,6 +6787,7 @@ export class SuperAgentConversations {
       gameId,
       ...(revision ? { revision } : {}),
       onDelivered: revision => {
+        (active.deliveredGameRevisions ??= new Map()).set(gameId, revision);
         if (selection?.id === gameId && selection.publishAction === 'fix' && isHostedPackageTarget(selection.publishTarget)) {
           active.chat.remote = { ...active.chat.remote, packageRepair: {
             gameId, target: selection.publishTarget, sourceRevision: selection.versionId, revision,
@@ -8970,7 +8974,9 @@ export class SuperAgentConversations {
           const draftCandidates = collectChatGameAttachments(active.chat);
           for (const candidate of draftCandidates) {
             if (active.wroteGameFilesIds?.has(candidate.id) || active.writtenGameCodeIds?.has(candidate.id)) continue;
-            const artifact = active.chat.artifacts.find(item => item.id === `game:${candidate.id}`);
+            const artifact = [...active.chat.artifacts]
+              .reverse()
+              .find(item => item.kind === 'game-project' && (item.projectId === candidate.id || item.id === `game:${candidate.id}`));
             if (artifact && (artifact.buildPhase === 'ready' || artifact.buildPhase === 'playable_preview')) continue;
             const reused = await games.reuseDraft(candidate.id, rawBrief);
             if (reused) {
@@ -9229,7 +9235,18 @@ export class SuperAgentConversations {
     if (kind === 'game-project') {
       const gameId = String(args.projectId || '');
       const game = await gameProjectsFor(this.store.directory).get(gameId);
-      const playUrl = (game.playUrl || `/api/games/${encodeURIComponent(game.id)}/play/index.html`).replace(/^\/api\//, '/motion-api/');
+      const explicitShelfRevision = typeof args.shelfRevision === 'string' && args.shelfRevision.trim()
+        ? args.shelfRevision.trim()
+        : undefined;
+      const pinnedRevision = explicitShelfRevision ?? (
+        game.source === 'mine' && game.shelfProjectId
+          ? (game.deliveredShelfRevision || game.shelfRevision || undefined)
+          : undefined
+      );
+      const basePlayUrl = (game.playUrl || `/api/games/${encodeURIComponent(game.id)}/play/index.html`).replace(/^\/api\//, '/motion-api/');
+      const playUrl = pinnedRevision && !/[?&](?:revision|rev)=/.test(basePlayUrl)
+        ? `${basePlayUrl}${basePlayUrl.includes('?') ? '&' : '?'}revision=${encodeURIComponent(pinnedRevision)}`
+        : basePlayUrl;
       const previewUrl = resolveGameArtifactPreviewUrl(game.id, game.cover);
       const revision = String(game.updatedAt || now);
       const fingerprint = game.source === 'mine'
@@ -9239,7 +9256,7 @@ export class SuperAgentConversations {
         ? 'ready'
         : 'playable_preview';
       return {
-        id: `game:${game.id}`,
+        id: pinnedRevision ? `game:${game.id}@${pinnedRevision}` : `game:${game.id}`,
         kind: 'game-project',
         title: game.titleCustomized ? game.title : customTitle || game.title,
         subtitle: `${game.genre} · ${game.playableAd ? 'Playable ad' : game.multiplayer ? 'Multiplayer' : 'Game Studio'}`,
@@ -9248,7 +9265,7 @@ export class SuperAgentConversations {
         scenario: game.orientation === 'portrait' ? 'portrait' : 'landscape',
         revision,
         buildPhase,
-        playableRevision: fingerprint ?? revision,
+        playableRevision: pinnedRevision ?? fingerprint ?? revision,
         url: playUrl,
         ...(previewUrl ? { previewUrl } : {}),
         createdAt: now,
@@ -9880,7 +9897,17 @@ export class SuperAgentConversations {
       }
       if (gameCard?.id) {
         const gameId = String(gameCard.id);
-        const artifactId = `game:${gameId}`;
+        const isShelfBacked = gameCard.source === 'mine' && Boolean(gameCard.shelfProjectId);
+        const deliveredRevisionForTurn = active.deliveredGameRevisions?.get(gameId);
+        const isPendingPilotDelivery = isShelfBacked
+          && (active.runtimeId === PILOT_RUNTIME_ID || active.chat.runtimeId === PILOT_RUNTIME_ID || Boolean(active.pilotGrant))
+          && !deliveredRevisionForTurn;
+        const cardShelfRevision = isShelfBacked
+          ? (deliveredRevisionForTurn
+            || (typeof gameCard.deliveredShelfRevision === 'string' && gameCard.deliveredShelfRevision.trim() ? gameCard.deliveredShelfRevision.trim() : undefined)
+            || (typeof gameCard.shelfRevision === 'string' && gameCard.shelfRevision.trim() ? gameCard.shelfRevision.trim() : undefined))
+          : undefined;
+        const artifactId = cardShelfRevision ? `game:${gameId}@${cardShelfRevision}` : `game:${gameId}`;
         if (gameAction === 'present') {
           active.touchedGameIds ??= new Set();
           active.touchedGameIds.add(gameId);
@@ -9899,6 +9926,10 @@ export class SuperAgentConversations {
               gameValidationFailed = true;
             }
           }
+          if (isPendingPilotDelivery) {
+            (active.mutatedGameIds ??= new Set()).add(gameId);
+            return undefined;
+          }
           const presented = await this.resolvePresentedArtifact({ kind: 'game-project', projectId: gameId }).catch(() => null);
           if (presented) {
             if (gameValidationFailed && presented.kind === 'game-project') {
@@ -9907,7 +9938,10 @@ export class SuperAgentConversations {
             return this.presentChatArtifact(active, presented);
           }
         }
-        const existing = active.chat.artifacts.find(item => item.id === artifactId);
+        const existing = active.chat.artifacts.find(item => item.id === artifactId)
+          ?? (isShelfBacked
+            ? [...active.chat.artifacts].reverse().find(item => item.kind === 'game-project' && (item.projectId === gameId || item.id === `game:${gameId}`))
+            : undefined);
         const alreadyInChat = Boolean(existing);
         const waitingForPlayable = existing?.buildPhase === 'building' && existing.presentedAt === undefined;
         const attachedToTurn = Boolean(
@@ -9957,7 +9991,10 @@ export class SuperAgentConversations {
         const rawPlayUrl = typeof gameCard.playUrl === 'string' && gameCard.playUrl.startsWith('/')
           ? gameCard.playUrl
           : `/api/games/${encodeURIComponent(gameId)}/play/index.html`;
-        const playUrl = rawPlayUrl.replace(/^\/api\//, '/motion-api/');
+        const basePlayUrl = rawPlayUrl.replace(/^\/api\//, '/motion-api/');
+        const playUrl = cardShelfRevision && !/[?&](?:revision|rev)=/.test(basePlayUrl)
+          ? `${basePlayUrl}${basePlayUrl.includes('?') ? '&' : '?'}revision=${encodeURIComponent(cardShelfRevision)}`
+          : basePlayUrl;
         const gameTitle = typeof gameCard.title === 'string' && gameCard.title.trim() ? gameCard.title.trim() : 'Game Project';
         const titleUpdated = gameAction === 'update_meta' && !active.chat.titleCustomized && gameTitle !== 'Game Project';
         if (titleUpdated) {
@@ -10012,11 +10049,13 @@ export class SuperAgentConversations {
           : alreadyPlayable
             ? 'playable_preview'
             : 'building';
-        const nextPlayableRevision = earlyPlayableValidated
-          ? (validatedFingerprint ?? existing?.playableRevision ?? revision)
-          : (isReady && (gameAction === 'publish' || gameAction === 'set_status'))
-            ? (readyFingerprint ?? existing?.playableRevision ?? revision)
-            : existing?.playableRevision;
+        const nextPlayableRevision = cardShelfRevision
+          ? cardShelfRevision
+          : earlyPlayableValidated
+            ? (validatedFingerprint ?? existing?.playableRevision ?? revision)
+            : (isReady && (gameAction === 'publish' || gameAction === 'set_status'))
+              ? (readyFingerprint ?? existing?.playableRevision ?? revision)
+              : existing?.playableRevision;
 
         // Preserve a localized/custom title set by present when status transitions concurrently.
         const artifactTitle = gameAction === 'update_meta'
@@ -10041,15 +10080,20 @@ export class SuperAgentConversations {
         };
 
         const alreadyPresentedThisTurn = Boolean(active.presentedArtifactIds?.has(artifactId));
-        const shouldPresentEarlyPlayable = earlyPlayableValidated && !alreadyPresentedThisTurn
+        // For Shelf-backed games, defer ready presentation until a concrete Shelf revision is known
+        // (and on Pilot turns, until deliverPilotGame finalizes this turn's revision) so one turn
+        // never emits both a mutable unversioned `game:<id>` card and a pinned `game:<id>@<rev>` card.
+        const deferShelfPresentation = isShelfBacked && (!cardShelfRevision || isPendingPilotDelivery);
+        const shouldPresentEarlyPlayable = !deferShelfPresentation
+          && earlyPlayableValidated && !alreadyPresentedThisTurn
           && (!alreadyInChat || waitingForPlayable);
-        const shouldPresentFinalReady =
-          (gameAction === 'publish' || (gameAction === 'set_status' && isReady))
+        const shouldPresentFinalReady = !deferShelfPresentation
+          && (gameAction === 'publish' || (gameAction === 'set_status' && isReady))
           && !alreadyPresentedThisTurn;
         const shouldPresentNow =
           shouldPresentEarlyPlayable
           || shouldPresentFinalReady
-          || ((gameAction === 'create' || gameAction === 'duplicate') && isReady && !alreadyInChat);
+          || (!deferShelfPresentation && (gameAction === 'create' || gameAction === 'duplicate') && isReady && !alreadyInChat);
 
         if (shouldPresentNow) {
           if (alreadyPresentedThisTurn && existing?.revision === revision && existing?.buildPhase === nextBuildPhase) {
@@ -10069,11 +10113,12 @@ export class SuperAgentConversations {
           return undefined;
         }
 
-        const shouldSilentUpsert =
+        const shouldSilentUpsert = !deferShelfPresentation && (
           earlyPlayableValidated
           || ((gameAction === 'publish' || (gameAction === 'set_status' && isReady)) && alreadyPresentedThisTurn)
           || (alreadyInChat && !waitingForPlayable
-            && (gameAction === 'update_meta' || gameAction === 'capture_cover' || wroteRunnableCode));
+            && (gameAction === 'update_meta' || gameAction === 'capture_cover' || wroteRunnableCode))
+        );
 
         if (shouldSilentUpsert) {
           const stored = this.upsertTurnArtifact(active, artifactDraft, false);
@@ -10179,37 +10224,79 @@ export class SuperAgentConversations {
         ...(active.mutatedGameIds ?? []),
       ]);
       for (const gameId of candidateGameIds) {
-        const artifactId = `game:${gameId}`;
-        const existing = active.chat.artifacts.find(item => item.id === artifactId);
+        const deliveredRevision = active.deliveredGameRevisions?.get(gameId);
+        const latestForGame = [...active.chat.artifacts]
+          .reverse()
+          .find(item => item.kind === 'game-project' && (item.projectId === gameId || item.id === `game:${gameId}`));
         const wroteRunnable = Boolean(active.writtenGameCodeIds?.has(gameId));
         const wroteAnyFiles = Boolean(active.wroteGameFilesIds?.has(gameId));
-        const alreadyPresentedThisTurn = Boolean(active.presentedArtifactIds?.has(artifactId));
-        const wroteToDeliveredGame = wroteAnyFiles && existing
-          && (existing.buildPhase !== 'building' || existing.presentedAt !== undefined);
-        if ((isTimeout || malformedDeepSeekTurn) && !wroteRunnable && !alreadyPresentedThisTurn && !wroteToDeliveredGame) continue;
+        const presentedForGameThisTurn = Boolean(
+          active.presentedArtifactIds && [...active.presentedArtifactIds].some(
+            id => id === `game:${gameId}` || id.startsWith(`game:${gameId}@`),
+          ),
+        );
+        const wroteToDeliveredGame = wroteAnyFiles && latestForGame
+          && (latestForGame.buildPhase !== 'building' || latestForGame.presentedAt !== undefined);
+        if ((isTimeout || malformedDeepSeekTurn) && !wroteRunnable && !presentedForGameThisTurn && !wroteToDeliveredGame) continue;
         let game = await games.get(gameId).catch(() => null);
         if (!game) continue;
         // Gate auto-promotion from `draft`/`building` -> `ready` across ALL engines (Codex, Claude, DeepSeek, timeouts):
         // require passing server-side validation and reject unmodified starter kits, while preserving games that are
         // already `ready`/`published` (including Fast Path built-in template remixes or explicit set_status("ready")).
-        if (game.source === 'mine' && (game.status === 'building' || game.status === 'draft') && (wroteRunnable || alreadyPresentedThisTurn || wroteToDeliveredGame)) {
+        if (game.source === 'mine' && (game.status === 'building' || game.status === 'draft') && (wroteRunnable || presentedForGameThisTurn || wroteToDeliveredGame)) {
           const validation = await games.validate(gameId).catch(() => null);
           const isUnmodifiedStarter = Boolean(validation?.warnings?.some(warning => warning.includes('still equals the starter kit')))
             || await games.isUntouchedDraft(gameId).catch(() => false);
           if (!validation?.passed || isUnmodifiedStarter) continue;
           game = await games.status(gameId, 'ready').catch(() => game);
         }
+        const pinnedRevision = deliveredRevision ?? (
+          game.source === 'mine' && game.shelfProjectId
+            ? (game.deliveredShelfRevision || game.shelfRevision || undefined)
+            : undefined
+        );
+        const artifactId = pinnedRevision ? `game:${gameId}@${pinnedRevision}` : `game:${gameId}`;
+        const existing = active.chat.artifacts.find(item => item.id === artifactId);
+        const alreadyPresentedThisTurn = Boolean(active.presentedArtifactIds?.has(artifactId));
         const isReady = game.status === 'ready' || game.status === 'published';
         const updatedThisTurn = Boolean(active.turnArtifactIds?.has(artifactId));
-        if (isReady && (wroteRunnable || wroteAnyFiles || alreadyPresentedThisTurn || updatedThisTurn)) {
+        if (isReady && (wroteRunnable || wroteAnyFiles || presentedForGameThisTurn || updatedThisTurn)) {
           gameReadyAfterTurn = true;
         }
         if (!wroteRunnable && existing && existing.revision === String(game.updatedAt || '') && existing.buildPhase === 'ready') continue;
         if (!isReady) continue;
         if (alreadyPresentedThisTurn && existing?.revision === String(game.updatedAt || '') && existing?.buildPhase === 'ready') continue;
-        const preservedTitle = existing?.title && existing.title !== 'Game Project' ? existing.title : undefined;
-        const artifact = await this.resolvePresentedArtifact({ kind: 'game-project', projectId: gameId, title: preservedTitle }).catch(() => null);
+        const previous = existing ?? latestForGame;
+        const preservedTitle = previous?.title && previous.title !== 'Game Project' ? previous.title : undefined;
+        const artifact = await this.resolvePresentedArtifact({
+          kind: 'game-project',
+          projectId: gameId,
+          title: preservedTitle,
+          ...(pinnedRevision ? { shelfRevision: pinnedRevision } : {}),
+        }).catch(() => null);
         if (artifact) {
+          if (pinnedRevision) {
+            // Drop any mutable unversioned `game:<id>` card created earlier in this turn (e.g. a
+            // building stage placeholder) so this turn resolves to a single pinned revision card.
+            const unversionedId = `game:${gameId}`;
+            const unversioned = active.chat.artifacts.find(item => item.id === unversionedId);
+            const dropUnversioned = Boolean(
+              unversioned && (
+                unversioned.buildPhase === 'building'
+                || unversioned.presentedAt === undefined
+                || active.presentedArtifactIds?.has(unversionedId)
+                || active.turnArtifactIds?.has(unversionedId)
+              ),
+            );
+            if (dropUnversioned) {
+              active.chat.artifacts = active.chat.artifacts.filter(item => item.id !== unversionedId);
+              active.presentedArtifactIds?.delete(unversionedId);
+              active.turnArtifactIds?.delete(unversionedId);
+              if (active.chat.activeArtifactId === unversionedId) {
+                active.chat.activeArtifactId = artifact.id;
+              }
+            }
+          }
           if (alreadyPresentedThisTurn) {
             this.upsertTurnArtifact(active, { ...artifact, buildPhase: 'ready' }, false);
             this.syncProjectDir(active.chat);

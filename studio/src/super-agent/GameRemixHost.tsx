@@ -244,7 +244,7 @@ export function GameRemixHost({
 }) {
   const { t } = useI18n();
   const remix = useRemixState();
-  const gameId = artifact.projectId || (artifact.id.startsWith('game:') ? artifact.id.slice('game:'.length) : '');
+  const gameId = artifact.projectId || (artifact.id.startsWith('game:') ? artifact.id.slice('game:'.length).split('@')[0] : '');
   const cloud = getCachedCloudDisklessMode();
   const accountEpoch = useCloudAccountEpoch();
   const scope = cloud ? getPrivateSwrIdentity() : null;
