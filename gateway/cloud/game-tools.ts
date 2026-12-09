@@ -20,10 +20,12 @@
  * project directory and plays the game in its own sandbox.
  */
 import { shelfGameTuning } from './shelf/game-tuning.ts';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import type { PilotShelfRevisions, PilotTurnClaims } from '../../src/auth/pilot-turn-token.ts';
 import type { ChatProjectRecord, ChatProjectStores } from '../../src/contracts/agent-chat-projects.ts';
 import { GameBundleFiles, type GameFileLocation } from '../../src/services/game-bundle-files.ts';
+import { designProjectsFor } from '../../design-projects.ts';
 import { analyzePngFrame, copyGameRevision, dispatchGameTool, GameError, gameProjectsFor, validateSelfTestReportInput, type GameProjects, type GameRevisionCopy } from '../../game-projects.ts';
 import { projectMountPath } from '../../shared/agent-projects.ts';
 import { isCloudDataOwner, type CloudDataOwner } from '../../shared/cloud-data-dir.ts';
@@ -77,6 +79,25 @@ export type CloudGameCreated = {
   mount: { path: string; writable: boolean };
 };
 
+/** A design project the Agent creates for its conversation (OPEND-6489). */
+export type CloudDesignCreateCall = {
+  /** The Agent's request ID: repeating the call returns the same project and mounts it again. */
+  requestId: string;
+  title?: string;
+  scenario?: string;
+  templateId?: string;
+  designSystemId?: string;
+};
+
+export type CloudDesignCreated = {
+  studio: 'design';
+  projectId: string;
+  title: string;
+  scenario: string;
+  entry: string;
+  mount: { path: string; writable: boolean };
+};
+
 type ProjectMounter = (
   owner: CloudDataOwner,
   claims: PilotTurnClaims,
@@ -107,6 +128,8 @@ export type CloudGameTools = {
    * running Pilot session. A failed mount keeps the game and the record, so repeating the call mounts it again.
    */
   createGame(claims: PilotTurnClaims, call: CloudGameCreateCall): Promise<CloudGameCreated>;
+  /** Creates a design project for the turn's conversation, records it there as writable and mounts it, as `createGame`. */
+  createDesign(claims: PilotTurnClaims, call: CloudDesignCreateCall): Promise<CloudDesignCreated>;
 };
 
 /** Pilot commits before each call, so the revision is normally visible at once; this bounds replication lag. */
@@ -140,6 +163,28 @@ export function createCloudGameTools(options: CloudGameToolsOptions): CloudGameT
   const bundles = shelf ? new GameBundleFiles(tmpdir(), shelf) : undefined;
 
   const ownerOf = (claims: PilotTurnClaims) => ({ workspaceId: claims.workspaceId, userId: claims.userId });
+
+  /**
+   * Records a project the Agent created as one its conversation edits and mounts it into the running session. A
+   * failed mount keeps the project and the record, so repeating the call with the same request ID mounts it again.
+   */
+  async function addAndMount(
+    owner: CloudDataOwner,
+    claims: PilotTurnClaims,
+    project: Omit<ChatProjectRecord, 'addedAt'>,
+    label: string,
+  ): Promise<{ path: string; writable: boolean }> {
+    const record = await projects!.forOwner(owner).add(claims.chatId, project);
+    try {
+      const mount = await mountProject(owner, claims, record);
+      return { path: mount.path, writable: mount.writable };
+    } catch (error) {
+      if (error instanceof PilotSessionError) {
+        throw fail(`${label} was created but could not be mounted: ${error.message} Repeat the call with the same requestId.`, 503, error.code);
+      }
+      throw error;
+    }
+  }
 
   /** Waits until Shelf shows `revision` for the game and returns the game's Shelf project. */
   async function pinRevision(games: GameProjects, gameId: string, revision: string): Promise<string> {
@@ -327,17 +372,24 @@ export function createCloudGameTools(options: CloudGameToolsOptions): CloudGameT
       const { game } = created;
       const shelfProjectId = await games.getShelfBinding(game.id);
       if (!shelfProjectId) throw fail('The new game has no Shelf project yet; retry the call.', 503, 'game_not_on_shelf');
-      const record = await table.add(claims.chatId, { studio: 'game', projectId: game.id, shelfProjectId, access: 'rw' });
-      let mount: PilotProjectMount;
-      try {
-        mount = await mountProject(owner, claims, record);
-      } catch (error) {
-        if (error instanceof PilotSessionError) {
-          throw fail(`Game ${game.id} was created but could not be mounted: ${error.message} Repeat the call with the same requestId.`, 503, error.code);
-        }
-        throw error;
-      }
-      return { studio: 'game', projectId: game.id, title: game.title, status: game.status, mount: { path: mount.path, writable: mount.writable } };
+      const mount = await addAndMount(owner, claims, { studio: 'game', projectId: game.id, shelfProjectId, access: 'rw' }, `Game ${game.id}`);
+      return { studio: 'game', projectId: game.id, title: game.title, status: game.status, mount };
+    },
+
+    async createDesign(claims, call) {
+      const owner = ownerOf(claims);
+      if (!isCloudDataOwner(owner)) throw fail('Invalid workspace', 400, 'INVALID_WORKSPACE');
+      if (!projects) throw fail('Conversation projects are unavailable.', 503, 'projects_unavailable');
+      if (!shelf) throw fail('Shelf storage is not configured', 503, 'shelf_unavailable');
+      const designs = designProjectsFor((await storeFor(owner)).directory);
+      // Scoped to the conversation, and hashed to fit the design service's request ID length.
+      const requestId = `og-agent:${createHash('sha256').update(`${claims.chatId}\n${call.requestId}`).digest('hex')}`;
+      const { requestId: _requestId, ...fields } = call;
+      const project = await designs.create({ ...fields, requestId });
+      const shelfProjectId = await designs.shelfProject(project.id);
+      if (!shelfProjectId) throw fail('The new design project has no Shelf project yet; retry the call.', 503, 'design_not_on_shelf');
+      const mount = await addAndMount(owner, claims, { studio: 'design', projectId: project.id, shelfProjectId, access: 'rw' }, `Design project ${project.id}`);
+      return { studio: 'design', projectId: project.id, title: project.title, scenario: project.scenario, entry: project.entry, mount };
     },
 
     async callGameTool(claims, call) {

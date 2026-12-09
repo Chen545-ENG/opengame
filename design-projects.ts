@@ -1762,6 +1762,31 @@ export class DesignProjects {
     return this.hydrate(await this.stored(id), origin);
   }
 
+  /** The Shelf project that keeps a design project's files, which a cloud Agent session mounts (OPEND-6489). */
+  async shelfProject(id: string): Promise<string | undefined> {
+    return (await this.stored(id, { trashed: false })).shelfProjectId;
+  }
+
+  /**
+   * Records the files an Agent committed to the project's files directly, from a mounted cloud session (OPEND-6489),
+   * as an Agent version; `version` is null when the latest version already has these files.
+   */
+  async recordAgentChange(id: string, origin = ''): Promise<{ project: DesignProjectDetail; version: DesignVersion | null }> {
+    return this.lock(async () => {
+      const stored = await this.stored(id, { trashed: false });
+      const snapshot = await this.files.snapshot(stored);
+      const latest = (await this.records.versions(stored.id)).versions.at(-1);
+      if (latest && versionRevision(latest) === snapshot.revision) {
+        return { project: await this.hydrate(stored, origin, snapshot), version: null };
+      }
+      stored.entry = this.resolveEntryPath(stored.entry, snapshot.files.map(f => f.path)) ?? stored.entry;
+      stored.updatedAt = Date.now();
+      await this.records.save(stored);
+      const version = await this.appendVersion(stored, snapshot, { source: 'agent', summary: 'Agent edit', entry: stored.entry });
+      return { project: await this.hydrate(stored, origin, snapshot), version };
+    });
+  }
+
   async state(id: string): Promise<{ revision: string; versionId: string | null; openComments: number; updatedAt: number }> {
     const stored = await this.stored(id);
     const [revision, log, comments] = await Promise.all([this.files.revision(stored), this.records.versions(stored.id), this.records.comments(stored.id)]);

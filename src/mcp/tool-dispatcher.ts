@@ -13,9 +13,11 @@ import { cloudPhase1Tools } from '../../shared/cloud-phase1-tools.ts';
 import { queryHostedCommunityFeed } from '../services/game-community.ts';
 import {
   assertNotSandboxMountedFileTool,
+  pilotDesignCreation,
   pilotGameCreation,
   pilotGameOperation,
   pilotTurnToolsByName,
+  type PilotDesignCreation,
   type PilotGameCreation,
 } from './pilot-game-kernel.ts';
 import {
@@ -145,6 +147,8 @@ export interface McpDomainPorts {
     ): Promise<unknown>;
     /** Creates or copies a game, records it for the conversation and mounts it into the Pilot session. */
     createGame(claims: PilotTurnClaims, call: PilotGameCreation): Promise<unknown>;
+    /** Creates a design project, records it for the conversation and mounts it into the Pilot session. */
+    createDesign?(claims: PilotTurnClaims, call: PilotDesignCreation): Promise<unknown>;
   };
 }
 
@@ -578,6 +582,34 @@ export class McpToolDispatcher {
         }
 
         const claims = { workspaceId: ctx.auth.workspaceId, userId: ctx.auth.userId, ...pilotTurn };
+        // The Agent creates design projects itself too; the new project joins the conversation's projects (OPEND-6489).
+        const designCreation = pilotDesignCreation(name, argsObj);
+        if (designCreation) {
+          requireToolScopes(ctx.auth, ['projects:write']);
+          if (!hasMinRole(ctx.auth, 'editor') || (ctx.auth.effectiveWriteAccess !== undefined && ctx.auth.effectiveWriteAccess !== 'writable')) {
+            throw new CloudError('FORBIDDEN', 'This workspace is read-only.', { status: 403, applied: false });
+          }
+          const createDesign = this.ports.pilotGames?.createDesign;
+          if (!createDesign) {
+            throw new CloudError('SERVICE_UNAVAILABLE', 'Design storage is unavailable.', { status: 503, applied: false });
+          }
+          accepted = true;
+          let value: unknown;
+          try {
+            value = await createDesign(claims, designCreation);
+          } catch (error) {
+            throw pilotGameToolError(error);
+          }
+          const result = publicToolResult(value) as Record<string, unknown>;
+          emitToolFinished('success', {
+            replayed: Boolean(result.replayed),
+            ...(typeof result.projectId === 'string' ? { workId: result.projectId } : {}),
+          });
+          return {
+            content: [{ type: 'text', text: JSON.stringify(result) }],
+            structuredContent: result,
+          };
+        }
         // The Agent creates or copies games itself; the new game joins the conversation's projects (OPEND-6489).
         const creation = pilotGameCreation(name, argsObj);
         const operation = creation ? undefined : pilotGameOperation(name, argsObj);

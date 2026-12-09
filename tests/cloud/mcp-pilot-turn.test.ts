@@ -9,7 +9,7 @@ import {
   type AuthEnv,
 } from '../../src/auth/index.ts';
 import { signPilotTurnToken, type PilotShelfRevisions, type PilotTurnClaims } from '../../src/auth/pilot-turn-token.ts';
-import type { PilotGameCreation } from '../../src/mcp/pilot-game-kernel.ts';
+import type { PilotDesignCreation, PilotGameCreation } from '../../src/mcp/pilot-game-kernel.ts';
 import { PAT_SCOPES } from '../../src/contracts/auth.ts';
 import { CloudError } from '../../src/contracts/errors.ts';
 import { PILOT_TURN_ACCESS_LOST_MESSAGE } from '../../src/auth/middleware.ts';
@@ -110,7 +110,7 @@ function setup(options: {
   };
   const activeChecks: PilotTurnClaims[] = [];
   const bridgeCalls: BridgeCall[] = [];
-  const creations: Array<{ claims: PilotTurnClaims; call: PilotGameCreation }> = [];
+  const creations: Array<{ claims: PilotTurnClaims; call: PilotGameCreation | PilotDesignCreation }> = [];
   const motionCalls: Array<{ name: string; auth: AuthContext; args: Record<string, unknown> }> = [];
   const withBridge = options.withBridge ?? true;
   const auth = {
@@ -204,6 +204,11 @@ function setup(options: {
         creations.push({ claims: c, call });
         if (options.bridgeError) throw options.bridgeError;
         return { studio: 'game', projectId: 'game-new', mount: { path: '/workspace/projects/game-new/', writable: true } };
+      },
+      async createDesign(c, call) {
+        creations.push({ claims: c, call });
+        if (options.bridgeError) throw options.bridgeError;
+        return { studio: 'design', projectId: 'design-new', mount: { path: '/workspace/projects/design-new/', writable: true } };
       },
     },
   });
@@ -634,6 +639,33 @@ describe('Pilot turn tokens on cloud /mcp (OPEND-6188)', () => {
       { claims, call: { action: 'duplicate', requestId: 'req-2', sourceGameId: GAME_ID } },
     ]);
     assert.equal(bridgeCalls.length, 0);
+  });
+
+  it('lets the Agent create a design project from a template, and refuses other design writes (OPEND-6489)', async () => {
+    const { app, token, bridgeCalls, creations, claims } = setup();
+    const created = await callTool(app, token, 'opendesign_project_write', {
+      studio: 'design', action: 'create', requestId: 'req-d', title: 'Launch deck', scenario: 'deck', templateId: 'dashboard',
+    }, null);
+    assert.notEqual(created.result.isError, true, JSON.stringify(created));
+    assert.deepEqual(created.result.structuredContent, {
+      studio: 'design', projectId: 'design-new', mount: { path: '/workspace/projects/design-new/', writable: true },
+    });
+    assert.deepEqual(creations, [{ claims, call: { requestId: 'req-d', title: 'Launch deck', scenario: 'deck', templateId: 'dashboard' } }]);
+    for (const args of [
+      { studio: 'design', action: 'update_meta', projectId: 'design-new', title: 'Renamed' },
+      { studio: 'design', action: 'create', title: 'No request ID' },
+      { studio: 'design', action: 'create', requestId: 'req-e', prompt: 'not a design field' },
+    ]) {
+      const body = await callTool(app, token, 'opendesign_project_write', args, null);
+      assert.equal(body.result.isError, true, JSON.stringify(body));
+    }
+    assert.equal(creations.length, 1);
+    assert.equal(bridgeCalls.length, 0);
+
+    const viewer = setup({ role: 'viewer' });
+    const refused = await callTool(viewer.app, viewer.token, 'opendesign_project_write', { studio: 'design', action: 'create', requestId: 'req-d' }, null);
+    assert.match(JSON.stringify(refused.result), /read-only/);
+    assert.equal(viewer.creations.length, 0);
   });
 
   it('keeps a viewer\'s turn read-only: game writes and creation return 403 without reaching storage (OPEND-6489)', async () => {

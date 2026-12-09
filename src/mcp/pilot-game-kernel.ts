@@ -145,7 +145,7 @@ export const pilotTurnKernelTools: readonly KernelToolDefinition[] = [
   ),
   buildScopedKernelTool(
     'opendesign_project_write',
-    'Create or update a Game or Motion project. Game: create, duplicate, update_meta, set_status (create and duplicate require requestId and mount the game). Motion: create (projectType, title, requirements, templateId, requestId), update_meta, duplicate, archive, restore, restore_version.',
+    'Create or update a Game, Design or Motion project. Game: create, duplicate, update_meta, set_status (create and duplicate require requestId and mount the game). Design: create (requestId, title, scenario, templateId, designSystemId) makes an HTML design project such as slides, a poster or a prototype and mounts it; edit its files in the mounted directory. Motion: create (projectType, title, requirements, templateId, requestId), update_meta, duplicate, archive, restore, restore_version.',
     [
       'requestId',
       'expectedRevision',
@@ -164,12 +164,14 @@ export const pilotTurnKernelTools: readonly KernelToolDefinition[] = [
       'namingLanguage',
       'sessionId',
       'templateId',
+      'scenario',
+      'designSystemId',
       'referenceVideoId',
       'referenceUrl',
       'params',
     ],
     { action: ['create', 'duplicate', 'update_meta', 'set_status', 'archive', 'restore', 'restore_version'] },
-    { studios: ['game', 'motion'], projectIdRequired: false },
+    { studios: ['game', 'design', 'motion'], projectIdRequired: false },
   ),
   buildScopedKernelTool(
     'opendesign_file_write',
@@ -283,6 +285,40 @@ export function pilotGameCreation(name: string, raw: Args): PilotGameCreation | 
     throw new ToolInputError('Describe the new game in prompt, or give it a title.', 'prompt', 'missing');
   }
   return { action: 'create', requestId, fields: fields as PilotGameCreation['fields'] };
+}
+
+/** A design project the Agent asks to create; it joins the conversation's projects and is mounted (OPEND-6489). */
+export type PilotDesignCreation = {
+  requestId: string;
+  title?: string;
+  scenario?: string;
+  templateId?: string;
+  designSystemId?: string;
+};
+
+const DESIGN_CREATE_FIELDS = new Set(['studio', 'action', 'requestId', 'title', 'scenario', 'templateId', 'designSystemId']);
+
+/**
+ * The create request of a `studio="design"` `opendesign_project_write` call, or undefined for any other call. A cloud
+ * design project is edited in its mounted directory, so creating it is the only design write.
+ */
+export function pilotDesignCreation(name: string, raw: Args): PilotDesignCreation | undefined {
+  if (name !== 'opendesign_project_write' || raw.studio !== 'design') return undefined;
+  if (raw.action !== 'create') {
+    throw new ToolInputError('Design projects take only action="create"; edit the files in the mounted directory.', 'action', 'invalid_enum');
+  }
+  const extra = Object.keys(raw).find(key => !DESIGN_CREATE_FIELDS.has(key) && raw[key] !== undefined);
+  if (extra) throw new ToolInputError(`${extra} is not used to create a design project.`, extra, 'invalid_combination');
+  validateInput(pilotTurnToolsByName.get(name)!.inputSchema, raw);
+  const { requestId, title, scenario, templateId, designSystemId } = raw;
+  if (typeof requestId !== 'string') throw new ToolInputError('requestId is required to create a design project.', 'requestId', 'missing');
+  return {
+    requestId,
+    ...(typeof title === 'string' ? { title } : {}),
+    ...(typeof scenario === 'string' ? { scenario } : {}),
+    ...(typeof templateId === 'string' ? { templateId } : {}),
+    ...(typeof designSystemId === 'string' ? { designSystemId } : {}),
+  };
 }
 
 /**

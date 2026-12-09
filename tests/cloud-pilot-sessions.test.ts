@@ -477,6 +477,27 @@ describe('Pilot session management', () => {
     assert.equal(chat.remote, undefined);
   });
 
+  it('records an attached design project as writable and mounts its Shelf project (OPEND-6489)', async () => {
+    const { pilot, chat, sessions, projects } = setup({
+      locateDesign: async projectId => {
+        if (projectId !== 'design-a') throw Object.assign(new Error('Design project not found'), { status: 404 });
+        return 'shelf-design-a';
+      },
+    });
+    chat.messages.push({ id: 'm1', role: 'user', text: 'Polish these slides', createdAt: 1, attachments: [{ id: 'design-a', kind: 'design-project', title: 'Deck' }] });
+    const session = await sessions.ensureSession({ chat, turnUserMessageId: 'm1' });
+    assert.deepEqual(plain(session).projects, [{ studio: 'design', projectId: 'design-a', shelfProjectId: 'shelf-design-a', access: 'rw' }]);
+    assert.deepEqual(pilot.calls[0].config.projects, [{ shelfProjectId: 'shelf-design-a', name: 'design-a', access: 'rw' }]);
+    assert.deepEqual((await projects.list(chat.id)).map(item => [item.studio, item.projectId, item.access]), [['design', 'design-a', 'rw']]);
+  });
+
+  it('refuses an attached design project that is not in the workspace without creating a session', async () => {
+    const { pilot, chat, sessions } = setup({ locateDesign: async () => { throw new Error('Design project not found'); } });
+    chat.messages.push({ id: 'm1', role: 'user', text: 'Edit', createdAt: 1, attachments: [{ id: 'gone', kind: 'design-project', title: 'Deck' }] });
+    await rejectsWith(sessions.ensureSession({ chat, turnUserMessageId: 'm1' }), 'project_not_found');
+    assert.equal(pilot.calls.length, 0);
+  });
+
   it('falls back to the latest game the conversation produced and ignores one that is gone', async () => {
     const { chat, sessions } = setup();
     chat.artifacts.push({ id: 'x', kind: 'game-project', title: 'Old', projectId: 'game-b', createdAt: 1, updatedAt: 1 });

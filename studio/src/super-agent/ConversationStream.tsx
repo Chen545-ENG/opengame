@@ -2145,6 +2145,8 @@ export function ConversationStream({
         && !chat?.messages.length
         && engineReadyForScaffold
         && scaffoldDesignScenario
+        // The cloud Agent creates the design project from the attached template itself.
+        && !getCachedCloudDisklessMode()
         && selectedDesignTemplate
         && !cappedAttachments.some(att => att.kind === 'design-project')
       ) {

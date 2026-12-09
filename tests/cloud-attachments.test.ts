@@ -272,7 +272,7 @@ test('an attachment the cloud Agent cannot get stops the send', async () => {
   );
   await rejects([{ id: 'u-9', kind: 'file', title: 'gone.txt', rootKey: 'upload' }], 400, PILOT_ATTACHMENT_MESSAGES.missing);
   await rejects([annotation({ screenshotUrl: '/cloud-api/super-agent/chats/chat-1/annotations/shot-9.png' })], 400, PILOT_ATTACHMENT_MESSAGES.missing);
-  await rejects([{ id: 'kit-1', kind: 'brand-kit', title: 'Brand' }], 400, PILOT_ATTACHMENT_MESSAGES.unsupported);
+  await rejects([{ id: 'kit-1', kind: 'brand-kit', title: 'Brand' }], 400, PILOT_ATTACHMENT_MESSAGES.ownBrandKit);
   await rejects([{ id: 'custom:/etc:passwd', kind: 'file', title: 'passwd', rootKey: 'custom:/etc', filePath: 'passwd' }], 400, PILOT_ATTACHMENT_MESSAGES.unsupported);
   await rejects([{ id: 'x', kind: 'file', title: 'x', rootKey: 'game:game-1', filePath: '../other/x' }], 400, PILOT_ATTACHMENT_MESSAGES.unsupported);
   await rejects([annotation({ projectId: 'game-elsewhere' })], 404, PILOT_ATTACHMENT_MESSAGES.gameNotFound);
@@ -468,6 +468,52 @@ test('an upload written to Shelf is handed to the library; screenshots are not, 
   const kept = await attachments.write({ kind: 'upload', id: 'u-2', name: 'b.png', relativePath: 'b.png' }, Buffer.from('png!'), 'image/png');
   assert.ok(shelf.has(kept.shelf!.projectId, 'u-2/b.png'));
 }));
+
+test('a design template is handed to the Agent by its ID and catalog title; an attached design project is mounted, not handed over (OPEND-6489)', async () => {
+  const withCatalog = sources({
+    catalogEntry: async (kind, id) => (kind === 'design-template' && id === 'dashboard' ? { title: 'Dashboard' } : null),
+  });
+  const template: SuperAgentResourceAttachment = { id: 'dashboard', kind: 'design-template', title: 'Old title' };
+  const project: SuperAgentResourceAttachment = { id: 'design-1', kind: 'design-project', title: 'Deck' };
+  const { text, attachments } = await handOver([template, project], { sources: withCatalog });
+  assert.deepEqual(parse(text), [{ type: 'design-template', templateId: 'dashboard', title: 'Dashboard' }]);
+  assert.deepEqual(attachments, []);
+  await assert.rejects(preparePilotAttachments([{ ...template, id: 'gone' }], withCatalog),
+    (error: unknown) => error instanceof CloudTurnError && error.status === 400 && error.code === 'template_not_found');
+});
+
+test('a design Skill and a catalog Brand Kit reach the Agent by ID; the user\'s own Brand Kit and a missing design project are refused (OPEND-6489)', async () => {
+  const lookups: string[] = [];
+  const designs = new Set(['design-1']);
+  const withCatalog = sources({
+    catalogEntry: async (kind, id) => {
+      lookups.push(`${kind}:${id}`);
+      if (kind === 'design-skill' && id === 'pitch-deck') return { title: 'Pitch deck', scenario: 'deck' };
+      if (kind === 'design-system' && id === 'linear') return { title: 'Linear' };
+      if (kind === 'skill') return undefined;
+      return null;
+    },
+    hasDesign: async projectId => designs.has(projectId),
+  });
+  const skill: SuperAgentResourceAttachment = { id: 'pitch-deck', kind: 'design-skill', title: 'Old' };
+  const kit: SuperAgentResourceAttachment = { id: 'catalog:linear', kind: 'brand-kit', title: 'Linear' };
+  const { text } = await handOver([skill, kit, { id: 'design-1', kind: 'design-project', title: 'Deck' }], { sources: withCatalog });
+  assert.deepEqual(parse(text), [
+    { type: 'design-skill', skillId: 'pitch-deck', title: 'Pitch deck', scenario: 'deck' },
+    { type: 'design-system', designSystemId: 'linear', title: 'Linear' },
+  ]);
+  assert.deepEqual(lookups, ['design-skill:pitch-deck', 'design-system:linear']);
+
+  const rejects = (attachment: SuperAgentResourceAttachment, code: string, message: string) =>
+    assert.rejects(preparePilotAttachments([attachment], withCatalog),
+      (error: unknown) => error instanceof CloudTurnError && error.status === 400 && error.code === code && error.message === message);
+  await rejects({ ...skill, id: 'gone' }, 'skill_not_found', PILOT_ATTACHMENT_MESSAGES.skillNotFound);
+  await rejects({ ...kit, id: 'catalog:gone' }, 'brand_kit_not_found', PILOT_ATTACHMENT_MESSAGES.brandKitNotFound);
+  await rejects({ ...kit, id: 'kit-of-mine' }, 'brand_kit_unsupported', PILOT_ATTACHMENT_MESSAGES.ownBrandKit);
+  await rejects({ id: 'design-gone', kind: 'design-project', title: 'Deck' }, 'design_project_not_found', PILOT_ATTACHMENT_MESSAGES.designProjectNotFound);
+  // A catalog this deployment does not have refuses the attachment rather than calling it missing.
+  await rejects({ id: 'brand-promo', kind: 'skill', title: 'Brand promo' }, 'attachment_unsupported', PILOT_ATTACHMENT_MESSAGES.unsupported);
+});
 
 test('a Motion Skill or template is named by its ID and catalog title, with or without a game (OPEND-6350)', async () => {
   const lookups: string[] = [];

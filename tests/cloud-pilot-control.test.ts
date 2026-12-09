@@ -13,6 +13,7 @@ import { CloudTurnError } from '../gateway/cloud/pilot/models.ts';
 import { chatProjectStoreFor } from '../gateway/chat-project-bindings.ts';
 import { setGameShelfForTesting, type ShelfClient } from '../gateway/cloud/shelf/client.ts';
 import { gameProjectsFor } from '../game-projects.ts';
+import { designProjectsFor } from '../design-projects.ts';
 import type { AmrPilotGrant } from '../src/auth/amr-pilot-auth.ts';
 import {
   PILOT_MESSAGES,
@@ -683,6 +684,41 @@ test('cloud turn: Stop cancels the input on Pilot and the conversation can send 
     pilot.emit(reply('1', 'Added.'));
     pilot.finish(pilotInputRequestId(chat.id, 'req-2'), 'completed');
     assert.equal((await service().waitForChat(chat.id)).state, 'idle');
+  });
+}));
+
+test('cloud turn: a design project the Agent changed becomes one Agent version and a preview card; an unchanged one adds neither (OPEND-6489)', () => fixture(async store => {
+  const pilot = new FakePilot();
+  await cloudService(store, pilot, async ({ service, runtime }) => {
+    const designs = designProjectsFor(store.directory);
+    const project = await designs.create({ requestId: 'req-design', title: 'Launch deck' });
+    const chat = await service().create({ engine: 'codex', permissionMode: 'on-request' });
+    await chatProjectStoreFor(store.directory).add(chat.id, { studio: 'design', projectId: project.id, shelfProjectId: 'shelf-d', access: 'rw' });
+    const versions = async () => (await designs.listVersions(project.id)).versions.length;
+    const before = await versions();
+
+    const turn = async (requestId: string, revisions: Record<string, string>) => {
+      await service().start(chat.id, { requestId, text: 'Polish the deck' }, runtime);
+      await until(() => pilot.inputs.has(pilotInputRequestId(chat.id, requestId)), 'Pilot holds the input');
+      pilot.emit(reply(requestId, 'Done.'));
+      pilot.finish(pilotInputRequestId(chat.id, requestId), 'completed', null, revisions);
+      return service().waitForChat(chat.id);
+    };
+
+    // The Agent edited the mounted files: the turn records them and presents the project.
+    await writeFile(path.join(designs.projectDir(project.id), project.entry), '<!doctype html><html><body><h1>Agent edit</h1></body></html>');
+    const edited = await turn('req-1', { 'shelf-d': 'r-1' });
+    assert.equal(edited.state, 'idle');
+    assert.equal(await versions(), before + 1);
+    const card = edited.artifacts.find(item => item.id === `design:${project.id}`);
+    assert.equal(card?.kind, 'design-project');
+    assert.equal(card?.revision, (await designs.get(project.id)).revision);
+
+    // Pilot reported the project again but its files did not change: no version, and the card is not presented again.
+    const presentedAt = card?.presentedAt;
+    const unchanged = await turn('req-2', { 'shelf-d': 'r-1' });
+    assert.equal(await versions(), before + 1);
+    assert.equal(unchanged.artifacts.find(item => item.id === `design:${project.id}`)?.presentedAt, presentedAt);
   });
 }));
 

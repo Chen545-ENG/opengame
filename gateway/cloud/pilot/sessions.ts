@@ -43,6 +43,7 @@ import type { ChatProjectRecord, ChatProjectStore } from '../../../src/contracts
 import { chatProjectStoreFor, pilotWriteAccessFor } from '../../chat-project-bindings.ts';
 import { pilotClient } from './client.ts';
 import { attachedGameId } from './attachments.ts';
+import { designProjectsFor } from '../../../design-projects.ts';
 import { buildPilotInstructions, PILOT_INSTRUCTIONS_VERSION } from './instructions.ts';
 import { splitModelValue } from './models.ts';
 
@@ -141,6 +142,7 @@ export interface PilotSessions {
 
 export type PilotSessionErrorCode =
   | 'game_not_found'
+  | 'project_not_found'
   | 'model_unavailable'
   | 'model_not_entitled'
   | 'no_workspace_access'
@@ -169,6 +171,11 @@ export type PilotSessionsDeps = {
   projects?: ChatProjectStore;
   /** Finds one of the workspace's own games; throws when it does not exist. Defaults to the game store. */
   locateGame?: (gameId: string) => Promise<PilotSessionGame>;
+  /**
+   * The Shelf project of one of the workspace's own design projects; throws when it does not exist. Defaults to the
+   * design project service bound to `workspaceDir` (OPEND-6489).
+   */
+  locateDesign?: (projectId: string) => Promise<string | undefined>;
   /**
    * Whether the person may still change projects (an editor or above). When they may not, every project is mounted
    * read-only, so the Agent cannot change a game through its sandbox files. Defaults to the check bound to
@@ -315,6 +322,7 @@ export function pilotSessionRequestId(chatId: string, seq: number): string {
 export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
   const getClient = deps.client ?? pilotClient;
   const locateGame = deps.locateGame ?? (gameId => storeGame(deps.workspaceDir, gameId));
+  const locateDesign = deps.locateDesign ?? (projectId => designProjectsFor(deps.workspaceDir).shelfProject(projectId));
   const log = deps.log ?? ((message, detail) => console.info(`[pilot-sessions] ${message}`, detail));
   const deadlineMs = deps.deadlineMs ?? PILOT_SESSION_DEADLINE_MS;
   const projectStore = deps.projects ?? chatProjectStoreFor(deps.workspaceDir);
@@ -371,9 +379,25 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
     }
   }
 
+  /** The design projects attached to the turn's message, with their Shelf projects; each must exist in this workspace. */
+  async function attachedDesigns(turn: PilotTurn): Promise<Array<{ projectId: string; shelfProjectId?: string }>> {
+    const message = turn.turnUserMessageId ? turn.chat.messages.find(item => item.id === turn.turnUserMessageId) : undefined;
+    const ids = [...new Set((message?.attachments ?? []).flatMap(item => item.kind === 'design-project' && item.id ? [item.id] : []))];
+    return Promise.all(ids.map(async projectId => {
+      let shelfProjectId: string | undefined;
+      try {
+        shelfProjectId = await locateDesign(projectId);
+      } catch (error) {
+        throw new PilotSessionError('project_not_found', 'An attached design project no longer exists. Remove it and send again.', { cause: error });
+      }
+      return { projectId, ...(shelfProjectId ? { shelfProjectId } : {}) };
+    }));
+  }
+
   /**
-   * The conversation's projects, after recording the turn's game as one the conversation edits. For a person who
-   * can no longer write (a viewer, OPEND-6489) every project is mounted read-only; the table keeps its access.
+   * The conversation's projects, after recording the turn's game and attached design projects as ones the
+   * conversation edits. For a person who can no longer write (a viewer, OPEND-6489) every project is mounted
+   * read-only; the table keeps its access.
    */
   async function conversationProjects(turn: PilotTurn, game: PilotSessionGame | undefined): Promise<ChatProjectRecord[]> {
     if (game) {
@@ -383,6 +407,9 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         ...(game.shelfProjectId ? { shelfProjectId: game.shelfProjectId } : {}),
         access: 'rw',
       });
+    }
+    for (const design of await attachedDesigns(turn)) {
+      await projectStore.add(turn.chat.id, { studio: 'design', ...design, access: 'rw' });
     }
     const projects = await projectStore.list(turn.chat.id);
     return (await mayWrite()) ? projects : projects.map(project => ({ ...project, access: 'ro' as const }));

@@ -19,7 +19,7 @@ import type { PilotTurnTokenIssuer } from '../src/auth/pilot-turn-grants.ts';
 import type { PilotTurnStores } from '../src/contracts/pilot-turns.ts';
 import type { ChatProjectStores } from '../src/contracts/agent-chat-projects.ts';
 import { setChatProjectStore, setPilotWriteAccess } from './chat-project-bindings.ts';
-import type { CloudGameCreateCall, CloudGameCreated, CloudGameToolCall } from './cloud/game-tools.ts';
+import type { CloudDesignCreateCall, CloudDesignCreated, CloudGameCreateCall, CloudGameCreated, CloudGameToolCall } from './cloud/game-tools.ts';
 import type { ConversationStoresByOwner } from '../src/contracts/agent-conversations.ts';
 import type { SuperAgentCluster } from '../src/contracts/super-agent-cluster.ts';
 import type { GameStoresByOwner } from '../src/contracts/game-store.ts';
@@ -172,6 +172,8 @@ export type CloudBridge = {
   callGameTool(claims: PilotTurnClaims, call: CloudGameToolCall): Promise<unknown>;
   /** Creates or copies a game for the turn's conversation and mounts it into its Pilot session (OPEND-6489). */
   createGame(claims: PilotTurnClaims, call: CloudGameCreateCall): Promise<CloudGameCreated>;
+  /** Creates a design project for the turn's conversation and mounts it into its Pilot session (OPEND-6489). */
+  createDesign(claims: PilotTurnClaims, call: CloudDesignCreateCall): Promise<CloudDesignCreated>;
   /**
    * Starts shutting down while requests keep being served: stops picking up other servers' conversation turns and
    * ends open conversation event streams so the HTTP server can drain. Call it before the server closes, `close()` after.
@@ -507,6 +509,10 @@ export async function createCloudBridge(
     async createGame(claims, call) {
       if (closing) throw new games.GameError('The server is shutting down', 503, 'SHUTTING_DOWN', false);
       return gameTools.createGame(claims, call);
+    },
+    async createDesign(claims, call) {
+      if (closing) throw new games.GameError('The server is shutting down', 503, 'SHUTTING_DOWN', false);
+      return gameTools.createDesign(claims, call);
     },
     async stopPilotSession(sessionKey) {
       await stopLocalPilotSession(sessionKey);

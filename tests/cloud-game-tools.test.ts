@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { GameError, gameProjectsFor } from '../game-projects.ts';
+import { designProjectsFor } from '../design-projects.ts';
 import { createCloudGameTools, type CloudGameToolCall, type CloudGameTools } from '../gateway/cloud/game-tools.ts';
 import { checkPilotDelivery } from '../gateway/cloud/pilot/delivery.ts';
 import { PilotSessionError, type PilotProjectMount } from '../gateway/cloud/pilot/sessions.ts';
@@ -485,6 +486,47 @@ describe('cloud game tools', () => {
 
     const noTable = createCloudGameTools({ storeFor, shelf: shelf.client, projects: undefined });
     await assert.rejects(noTable.createGame(claims({ chatId }), duplicate), status(503, 'projects_unavailable'));
+  });
+
+  test('create makes a design project from a template, records it as writable and mounts it (OPEND-6489)', async () => {
+    const mounts: Array<{ chatId: string; projectId: string; shelfProjectId?: string; access: string }> = [];
+    let failMount = true;
+    const creator = createCloudGameTools({
+      storeFor, shelf: shelf.client, projects, revisionWaitMs: WAIT_MS, tmpDir: snapshotDir,
+      mountProject: async (_owner, turn, project): Promise<PilotProjectMount> => {
+        mounts.push({ chatId: turn.chatId, ...project });
+        if (failMount) throw new PilotSessionError('pilot_unavailable', 'Pilot is restarting.');
+        return { name: project.projectId, shelfProjectId: project.shelfProjectId!, path: `/workspace/projects/${project.projectId}/`, writable: true };
+      },
+    });
+    const designs = designProjectsFor((await storeFor(OWNER)).directory);
+    const shelfOf = designs.shelfProject.bind(designs);
+    const chatId = 'chat-that-designs';
+    const create = { requestId: 'req-deck', title: 'Launch deck', templateId: 'dashboard' };
+    try {
+      // A design project kept on disk has no Shelf project to mount.
+      await assert.rejects(creator.createDesign(claims({ chatId }), create), status(503, 'design_not_on_shelf'));
+      designs.shelfProject = async id => { await designs.get(id); return `shelf-${id}`; };
+
+      // The mount fails: the project and its record stay, and repeating the call mounts the same project.
+      await assert.rejects(creator.createDesign(claims({ chatId }), create), status(503, 'pilot_unavailable'));
+      failMount = false;
+      const created = await creator.createDesign(claims({ chatId }), create);
+      assert.equal(created.studio, 'design');
+      assert.equal(created.title, 'Launch deck');
+      assert.deepEqual(created.mount, { path: `/workspace/projects/${created.projectId}/`, writable: true });
+      assert.deepEqual((await projects.forOwner(OWNER).list(chatId)).map(item => [item.studio, item.projectId, item.shelfProjectId, item.access]),
+        [['design', created.projectId, `shelf-${created.projectId}`, 'rw']]);
+      assert.deepEqual(mounts.slice(-2).map(mount => mount.projectId), [created.projectId, created.projectId]);
+
+      // The same request ID in another conversation makes another project.
+      const elsewhere = await creator.createDesign(claims({ chatId: 'another-chat' }), create);
+      assert.notEqual(elsewhere.projectId, created.projectId);
+
+      await assert.rejects(creator.createDesign(claims({ chatId }), { requestId: 'req-missing', templateId: 'no-such-template' }), status(404));
+    } finally {
+      designs.shelfProject = shelfOf;
+    }
   });
 
   // Runs last: it commits revisions after r3.
