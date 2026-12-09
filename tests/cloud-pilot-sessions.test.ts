@@ -498,6 +498,26 @@ describe('Pilot session management', () => {
     assert.deepEqual((await projects.list(chat.id)).map(item => [item.studio, item.projectId, item.access]), [['design', 'design-a', 'rw']]);
   });
 
+  it('records an attached Motion project and the project of a Motion annotation as writable, without mounting them (OPEND-6673)', async () => {
+    const { pilot, chat, sessions, projects } = setup();
+    const attached = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const annotated = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    chat.messages.push({
+      id: 'm1', role: 'user', text: 'Shorten the intro', createdAt: 1, attachments: [
+        { id: attached, kind: 'motion-project', title: 'Promo cut' },
+        { id: 'sel-1', kind: 'browser-annotation', title: 'Title card', annotation: { mode: 'motion-selection', pageUrl: '/editor', artifactKind: 'motion-project', projectId: annotated } },
+        { id: 'sel-2', kind: 'browser-annotation', title: 'Old', annotation: { mode: 'motion-selection', pageUrl: '/editor', artifactKind: 'motion-project', projectId: 'project' } },
+      ],
+    });
+    const session = await sessions.ensureSession({ chat, turnUserMessageId: 'm1' });
+    assert.deepEqual(plain(session).projects, [
+      { studio: 'motion', projectId: attached, access: 'rw' },
+      { studio: 'motion', projectId: annotated, access: 'rw' },
+    ]);
+    assert.deepEqual(pilot.calls[0].config.projects ?? [], [], 'Motion projects live in the cloud workspace, not in the sandbox');
+    assert.deepEqual((await projects.list(chat.id)).map(item => [item.studio, item.projectId]), [['motion', attached], ['motion', annotated]]);
+  });
+
   it('refuses an attached design project that is not in the workspace without creating a session', async () => {
     const { pilot, chat, sessions } = setup({ locateDesign: async () => { throw new Error('Design project not found'); } });
     chat.messages.push({ id: 'm1', role: 'user', text: 'Edit', createdAt: 1, attachments: [{ id: 'gone', kind: 'design-project', title: 'Deck' }] });

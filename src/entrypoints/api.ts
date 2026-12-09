@@ -68,7 +68,7 @@ import {
   integrationHost,
 } from '../../shared/integration.ts';
 import { loadLibrarySkills, skillNextStep } from '../../shared/library-skill-catalog.ts';
-import { motionAttachmentCatalog, type MotionAttachmentCatalogSource } from '../services/motion-attachment-catalog.ts';
+import { findAttachableMotionProject, motionAttachmentCatalog, type MotionAttachmentCatalogSource } from '../services/motion-attachment-catalog.ts';
 import { cloudPhase1Tools, cloudPhase1McpCapabilities } from '../../shared/cloud-phase1-tools.ts';
 import { MAX_GENERATION_PROMPT_LENGTH } from '../../shared/asset-limits.ts';
 import { assetMediaUrl } from '../../shared/asset-library.ts';
@@ -867,6 +867,8 @@ export function loadCloudBridge(config: Pick<AppConfig,
             trailers: createPgGameTrailerStores(db),
             // Which projects each conversation may read or write; game tools of a Pilot turn check it (OPEND-6489).
             projects: createPgChatProjectStores(db),
+            // Attached Motion projects are checked against the workspace's projects before a turn starts (OPEND-6673).
+            motionProjects: { find: (workspaceId: string, projectId: string) => findAttachableMotionProject(db, workspaceId, projectId) },
           }
         : {}),
       ...(db && cloudDesignStudioEnabled(config, true)

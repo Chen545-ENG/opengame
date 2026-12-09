@@ -42,7 +42,7 @@ import { projectMountPath } from '../../../shared/agent-projects.ts';
 import type { ChatProjectRecord, ChatProjectStore } from '../../../src/contracts/agent-chat-projects.ts';
 import { chatProjectStoreFor, pilotWriteAccessFor } from '../../chat-project-bindings.ts';
 import { pilotClient } from './client.ts';
-import { attachedGameId } from './attachments.ts';
+import { attachedGameId, attachedMotionProjectIds } from './attachments.ts';
 import { designProjectsFor } from '../../../design-projects.ts';
 import { buildPilotInstructions, PILOT_INSTRUCTIONS_VERSION } from './instructions.ts';
 import { splitModelValue } from './models.ts';
@@ -400,8 +400,8 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
   }
 
   /**
-   * The conversation's projects, after recording the turn's game and attached design projects as ones the
-   * conversation edits. For a person who can no longer write (a viewer, OPEND-6489) every project is mounted
+   * The conversation's projects, after recording the turn's game and attached design and Motion projects as ones
+   * the conversation edits. For a person who can no longer write (a viewer, OPEND-6489) every project is mounted
    * read-only; the table keeps its access.
    */
   async function conversationProjects(turn: PilotTurn, game: PilotSessionGame | undefined): Promise<ChatProjectRecord[]> {
@@ -415,6 +415,12 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
     }
     for (const design of await attachedDesigns(turn)) {
       await projectStore.add(turn.chat.id, { studio: 'design', ...design, access: 'rw' });
+    }
+    // Attached Motion projects were checked when the turn started (OPEND-6673). They stay in the cloud workspace, so
+    // they are recorded without a Shelf project and never mounted; the turn context lists them for the Motion tools.
+    const message = turn.turnUserMessageId ? turn.chat.messages.find(item => item.id === turn.turnUserMessageId) : undefined;
+    for (const projectId of attachedMotionProjectIds(message?.attachments)) {
+      await projectStore.add(turn.chat.id, { studio: 'motion', projectId, access: 'rw' });
     }
     const projects = await projectStore.list(turn.chat.id);
     return (await mayWrite()) ? projects : projects.map(project => ({ ...project, access: 'ro' as const }));
