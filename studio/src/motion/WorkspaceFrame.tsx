@@ -1236,6 +1236,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
     },
     onOpenBrandKit: brandKitEnabled ? kitId => navigatePage({ settings: 'brand-kit', brandKit: kitId ?? null, assets: false, skills: false, templates: false }) : undefined,
     onOpenMcp: () => openMcp(undefined, undefined, false),
+    onOpenModelHub: openModelHub,
     onNotify: (msg, tone = 'info') => navigationToast.showToast(msg, tone, 'feedback'),
   };
 

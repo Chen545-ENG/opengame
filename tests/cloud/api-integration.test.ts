@@ -3709,8 +3709,19 @@ describe('Cloud API Entrypoint — Static Assets, Read-Only GSAP & API 404 vs SP
       assert.equal(spaNotModified.status, 304);
       assert.equal(spaNotModified.headers.get('etag'), spaEtag);
 
+      const nb3 = await app.request('/pt-BR/models/nano-banana-3?prompt=hello');
+      assert.equal(nb3.status, 200);
+      const nb3Html = await nb3.text();
+      assert.match(nb3Html, /<html lang="pt-BR"/);
+      assert.ok(nb3Html.includes('rel="canonical" href="https://motion.example.test/pt-BR/models/nano-banana-3"'));
+      assert.ok(nb3Html.includes('href="https://motion.example.test/en/models/nano-banana-3" hreflang="x-default"'));
+      assert.equal((await app.request('/model-hub/nano-banana-3')).status, 200);
+      const overview = await app.request('/models/nano-banana-3');
+      assert.equal(overview.status, 200);
+      assert.doesNotMatch(await overview.text(), /data-localized-model-hub/);
+
       // Unknown SPA paths and /404 return HTTP 404 with the Studio HTML shell (never 200 or 304)
-      for (const unknownPath of ['/brand-kits', '/projects/client-route', '/404']) {
+      for (const unknownPath of ['/brand-kits', '/projects/client-route', '/404', '/xx/models/nano-banana-3', '/en/models/happywan', '/en/explore']) {
         const missingRes = await app.request(unknownPath, {
           headers: { 'If-None-Match': spaEtag },
         });

@@ -1,3 +1,5 @@
+import { localizedModelHubRedirect, parseLocalizedModelHubPath } from '../../../shared/localized-model-hub';
+
 export const AUTH_PENDING_DRAFT_KEY = 'openmotion.auth.pending-draft.v1';
 export const HOME_DRAFT_STORAGE_KEY = 'motion.home.draft.v1';
 export const STUDIO_DRAFTS_STORAGE_KEY = 'openmotion.studio.drafts.v1';
@@ -231,7 +233,11 @@ export function matchesAuthReturnPath(returnTo: string): boolean {
     const actual = new URL(window.location.href);
     if (expected.origin !== origin) return false;
     for (const url of [expected, actual]) url.searchParams.delete('auth_cancelled');
-    return expected.pathname === actual.pathname && expected.search === actual.search && expected.hash === actual.hash;
+    const localized = parseLocalizedModelHubPath(actual.pathname);
+    // Old NB3 sign-in returns keep the exact intent after the pathname-only redirect.
+    const samePath = expected.pathname === actual.pathname || (localized !== null
+      && localizedModelHubRedirect(expected.pathname, '', '', localized.locale) === actual.pathname);
+    return samePath && expected.search === actual.search && expected.hash === actual.hash;
   } catch {
     return false;
   }
