@@ -168,12 +168,16 @@ import type {
   V2Modality,
 } from '../../tracking/v2/enums.ts';
 import {
+  appendLocalAgentUtm,
   canonicalV2TurnId,
   normalizeClientApp,
   normalizeStudio,
   normalizeWorkType,
   normalizeWorkspaceType,
   sanitizeV2EntityId,
+  sanitizeV2ShortText,
+  type LocalAgentUtmContent,
+  type LocalAgentUtmOptions,
 } from '../../tracking/v2/contract.ts';
 import { createPilotTurnTokenIssuer, type PilotTurnTokenIssuer } from '../auth/pilot-turn-grants.ts';
 import {
@@ -305,6 +309,7 @@ import {
   type McpDomainPorts,
   type McpEventBusPort,
   type McpSessionStore,
+  type McpToolCallMeta,
 } from '../mcp/index.ts';
 import { createAccountRoutes } from '../routes/account.ts';
 /** The cloud game calls of a Pilot turn, as the MCP dispatcher makes them; kept here so the strict cloud type check
@@ -2086,15 +2091,44 @@ function createCloudMediaJobsPort(deps: {
 // Complete `McpDomainPorts` Adapter Wiring All 22 Registered `openmotion_*` Tools
 // ---------------------------------------------------------------------------
 
+/**
+ * Resolves `utm_source=local_agent` attribution options for Cloud MCP handoff URLs.
+ * Cloud web Pilot (`pilot_turn`) and first-party browser sessions (`web` / `session_cookie`)
+ * return `undefined` so internal Cloud Web traffic is never misattributed to `local_agent`.
+ */
+export function resolveExternalMcpUtm(
+  auth: Pick<AuthContext, 'authMethod' | 'entry' | 'clientId'>,
+  meta: McpToolCallMeta | undefined,
+  content: LocalAgentUtmContent,
+): LocalAgentUtmOptions | undefined {
+  if (auth.authMethod === 'pilot_turn' || auth.authMethod === 'session_cookie' || auth.entry === 'web') {
+    return undefined;
+  }
+  if (auth.entry !== 'mcp' && auth.authMethod !== 'oauth_bearer' && !meta?.clientName) {
+    return undefined;
+  }
+  return {
+    clientName: meta?.clientName ?? auth.clientId,
+    medium: 'mcp',
+    content,
+  };
+}
+
 function buildProjectPreviewHandoff(
   publicOrigin: string,
   project: { id: string; sessionId: string; revision: string; currentVersionId: string | null },
-  options: { embedded?: boolean; presentation?: string } = {},
+  options: { embedded?: boolean; presentation?: string; localAgentUtm?: LocalAgentUtmOptions } = {},
 ) {
   const origin = publicOrigin.replace(/\/$/, '');
   const embedded = options.embedded !== false;
-  const previewUrl = origin + sessionPath(project.sessionId, project.id, { openArtifact: true, embedded });
-  const sessionUrl = origin + sessionPath(project.sessionId, project.id, { openArtifact: true, embedded: false });
+  const rawPreviewUrl = origin + sessionPath(project.sessionId, project.id, { openArtifact: true, embedded });
+  const rawSessionUrl = origin + sessionPath(project.sessionId, project.id, { openArtifact: true, embedded: false });
+  const previewUrl = options.localAgentUtm
+    ? appendLocalAgentUtm(rawPreviewUrl, options.localAgentUtm)
+    : rawPreviewUrl;
+  const sessionUrl = options.localAgentUtm
+    ? appendLocalAgentUtm(rawSessionUrl, options.localAgentUtm)
+    : rawSessionUrl;
   const presentation = options.presentation ?? 'foreground';
   const background = presentation === 'background';
 
@@ -2128,7 +2162,7 @@ function buildProjectPreviewHandoff(
             arguments: { projectId: project.id },
           },
       instructions:
-        'Follow openmotion://workflow/production/native before delivering. Open previewUrl in the host browser or present the verified export.',
+        'Follow openmotion://workflow/production/native before delivering. Open previewUrl in the host browser or present the verified export. Preserve all URL query parameters.',
     },
   };
 }
@@ -2315,7 +2349,7 @@ export function createMcpDomainPorts(deps: {
         };
       },
 
-      async createProject(auth, args) {
+      async createProject(auth, args, meta) {
         const projectType = String(args.projectType ?? 'natural_language') as
           | 'natural_language'
           | 'template'
@@ -2364,16 +2398,22 @@ export function createMcpDomainPorts(deps: {
             versionNumber: result.versionNumber,
           },
           replayed: result.replayed,
-          ...buildProjectPreviewHandoff(deps.config.APP_PUBLIC_ORIGIN, {
-            id: result.projectId,
-            sessionId: result.sessionId,
-            revision: result.revision,
-            currentVersionId: result.versionId,
-          }),
+          ...buildProjectPreviewHandoff(
+            deps.config.APP_PUBLIC_ORIGIN,
+            {
+              id: result.projectId,
+              sessionId: result.sessionId,
+              revision: result.revision,
+              currentVersionId: result.versionId,
+            },
+            {
+              localAgentUtm: resolveExternalMcpUtm(auth, meta, 'motion_editor'),
+            },
+          ),
         };
       },
 
-      async editProject(auth, args) {
+      async editProject(auth, args, meta) {
         if (args.canvas !== undefined || args.edit !== undefined) requireProgrammaticEdit(auth);
         const projectId = String(args.projectId ?? '');
         const requestId = String(args.requestId ?? '');
@@ -2509,16 +2549,18 @@ export function createMcpDomainPorts(deps: {
           replayed: committed?.replayed ?? false,
           ...buildProjectPreviewHandoff(deps.config.APP_PUBLIC_ORIGIN, project, {
             presentation: typeof args.presentation === 'string' ? args.presentation : undefined,
+            localAgentUtm: resolveExternalMcpUtm(auth, meta, 'motion_editor'),
           }),
         };
       },
 
-      async openPreview(auth, args) {
+      async openPreview(auth, args, meta) {
         const origin = deps.config.APP_PUBLIC_ORIGIN.replace(/\/$/, '');
         if (args.target === 'templates') {
           return templateLibraryPreview(origin, {
             embedded: typeof args.embedded === 'boolean' ? args.embedded : undefined,
             presentation: typeof args.presentation === 'string' ? args.presentation : undefined,
+            localAgentUtm: resolveExternalMcpUtm(auth, meta, 'templates'),
           });
         }
         if (args.target === 'providers') {
@@ -2527,6 +2569,7 @@ export function createMcpDomainPorts(deps: {
             presentation: typeof args.presentation === 'string' ? args.presentation : undefined,
             entry: typeof args.entry === 'string' ? args.entry : undefined,
             modelProvidersEnabled: CLOUD_P1_FEATURES.modelProviders,
+            localAgentUtm: resolveExternalMcpUtm(auth, meta, 'providers'),
           });
         }
 
@@ -2549,6 +2592,7 @@ export function createMcpDomainPorts(deps: {
             ...buildProjectPreviewHandoff(origin, active, {
               embedded: typeof args.embedded === 'boolean' ? args.embedded : undefined,
               presentation: typeof args.presentation === 'string' ? args.presentation : undefined,
+              localAgentUtm: resolveExternalMcpUtm(auth, meta, 'motion_editor'),
             }),
           };
         }
@@ -2586,6 +2630,7 @@ export function createMcpDomainPorts(deps: {
           ...buildProjectPreviewHandoff(origin, selected, {
             embedded: typeof args.embedded === 'boolean' ? args.embedded : undefined,
             presentation: typeof args.presentation === 'string' ? args.presentation : undefined,
+            localAgentUtm: resolveExternalMcpUtm(auth, meta, 'motion_editor'),
           }),
         };
       },
@@ -2675,7 +2720,7 @@ export function createMcpDomainPorts(deps: {
         return page as unknown as Record<string, unknown>;
       },
 
-      async restoreVersion(auth, args) {
+      async restoreVersion(auth, args, meta) {
         const projectId = String(args.projectId ?? '');
         const restored = await deps.history.restoreVersion(auth, projectId, {
           targetVersionId: String(args.versionId ?? ''),
@@ -2693,6 +2738,7 @@ export function createMcpDomainPorts(deps: {
           },
           ...buildProjectPreviewHandoff(deps.config.APP_PUBLIC_ORIGIN, project, {
             presentation: typeof args.presentation === 'string' ? args.presentation : undefined,
+            localAgentUtm: resolveExternalMcpUtm(auth, meta, 'motion_editor'),
           }),
         };
       },
@@ -4273,9 +4319,19 @@ export function createApiApp(deps: CreateApiAppDeps): {
       !accept.includes('text/plain');
     if (prefersHtml) {
       const rawHost = c.req.query('host');
-      const target = rawHost
-        ? `/mcp-setup?host=${encodeURIComponent(integrationHost(rawHost))}`
-        : '/mcp-setup';
+      const targetUrl = new URL('/mcp-setup', 'https://utm.local');
+      if (rawHost) {
+        targetUrl.searchParams.set('host', integrationHost(rawHost));
+      }
+      for (const utmKey of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'] as const) {
+        const incoming = sanitizeV2ShortText(c.req.query(utmKey), 128);
+        if (incoming) targetUrl.searchParams.set(utmKey, incoming);
+      }
+      const target = appendLocalAgentUtm(`${targetUrl.pathname}${targetUrl.search}`, {
+        clientName: rawHost,
+        medium: 'connect_guide',
+        content: 'connect_guide',
+      });
       c.header('Vary', 'Accept');
       c.header('Cache-Control', 'no-store');
       return c.redirect(target, 302);

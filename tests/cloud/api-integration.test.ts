@@ -2762,9 +2762,21 @@ describe('Cloud API Entrypoint — Auth Isolation & First-Access Welcome Bootstr
       headers: { Accept: 'text/html,application/xhtml+xml' },
     });
     assert.equal(publicGuideBrowserRes.status, 302);
-    assert.equal(publicGuideBrowserRes.headers.get('location'), '/mcp-setup?host=codex');
+    assert.equal(
+      publicGuideBrowserRes.headers.get('location'),
+      '/mcp-setup?host=codex&utm_source=local_agent&utm_medium=connect_guide&utm_campaign=codex&utm_content=connect_guide',
+    );
     assert.match(publicGuideBrowserRes.headers.get('vary') ?? '', /\bAccept\b/i);
     assert.equal(publicGuideBrowserRes.headers.get('cache-control'), 'no-store');
+
+    const workbuddyGuideBrowserRes = await app.request('/connect/guide?host=workbuddy', {
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+    });
+    assert.equal(workbuddyGuideBrowserRes.status, 302);
+    assert.equal(
+      workbuddyGuideBrowserRes.headers.get('location'),
+      '/mcp-setup?host=codex&utm_source=local_agent&utm_medium=connect_guide&utm_campaign=workbuddy&utm_content=connect_guide',
+    );
 
     const publicConfigRes = await app.request('/connect/config?host=codex');
     assert.equal(publicConfigRes.status, 200);
@@ -3172,6 +3184,10 @@ describe('Cloud API Entrypoint — End-to-End Product, Studio & Streamable HTTP 
         'https://motion.example.test/',
       ),
     );
+    const templatesPreviewUrl = new URL(previewStructured.url ?? previewStructured.previewUrl ?? '');
+    assert.equal(templatesPreviewUrl.searchParams.get('utm_source'), 'local_agent');
+    assert.equal(templatesPreviewUrl.searchParams.get('utm_medium'), 'mcp');
+    assert.equal(templatesPreviewUrl.searchParams.get('utm_content'), 'templates');
 
     // 9b. openmotion_open_preview(providers) aligns with CLOUD_P1_FEATURES.modelProviders gate
     const providersPreviewRes = await callMcp(801, 'tools/call', {
@@ -3189,6 +3205,9 @@ describe('Cloud API Entrypoint — End-to-End Product, Studio & Streamable HTTP 
     assert.equal(providersPreviewUrl.searchParams.get('entry_from'), 'agent_media_upgrade_free');
     assert.equal(providersPreviewUrl.searchParams.get('embed'), '1');
     assert.equal(providersPreviewUrl.searchParams.get('provider'), null);
+    assert.equal(providersPreviewUrl.searchParams.get('utm_source'), 'local_agent');
+    assert.equal(providersPreviewUrl.searchParams.get('utm_medium'), 'mcp');
+    assert.equal(providersPreviewUrl.searchParams.get('utm_content'), 'providers');
     assert.match(providersPreview.previewHandoff.instructions, /Verify that Default models is visible/);
     assert.match(providersPreview.previewHandoff.instructions, /Settings > Account/);
     assert.match(providersPreview.previewHandoff.instructions, /Subscription & usage/);
