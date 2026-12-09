@@ -3555,6 +3555,38 @@ export class SuperAgentConversations {
     return chat;
   }
 
+  /**
+   * Returns the live running/waiting Super Agent turn targeting a Motion project, if any
+   * (local desktop parity for OPEND-6424 soft lock).
+   */
+  findActiveMotionProjectTurn(projectId: string): { chatId: string; state: 'running' | 'waiting' } | null {
+    if (!projectId) return null;
+    for (const active of this.active.values()) {
+      if (active.stopped) continue;
+      const state = active.chat.state;
+      if (state !== 'running' && state !== 'waiting') continue;
+      const hasArtifact = active.chat.artifacts.some(
+        item => item.kind === 'motion-project' && item.projectId === projectId,
+      );
+      let hasLatestUserAttachment = false;
+      if (!hasArtifact) {
+        for (let i = active.chat.messages.length - 1; i >= 0; i -= 1) {
+          const msg = active.chat.messages[i];
+          if (msg.role === 'user') {
+            hasLatestUserAttachment = Boolean(
+              msg.attachments?.some(att => att.kind === 'motion-project' && att.id === projectId),
+            );
+            break;
+          }
+        }
+      }
+      if (hasArtifact || hasLatestUserAttachment) {
+        return { chatId: active.chat.id, state };
+      }
+    }
+    return null;
+  }
+
   private async renameChatGame(chat: SuperAgentChat, title: string) {
     const ids = new Set<string>();
     for (const artifact of chat.artifacts) {
