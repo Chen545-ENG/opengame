@@ -290,6 +290,7 @@ import { projects } from '../db/schema/projects.ts';
 import { cloudDataRoot, getConfig, isCloudBridgeEnabled, type AppConfig } from '../infra/config.ts';
 import { createLogger, type Logger } from '../infra/logger.ts';
 import { WindowedRateLimiter, resolveTrustedClientIp } from '../infra/request-rate-limit.ts';
+import { cspReportRoutes, STUDIO_CSP_REPORT_PATH } from '../routes/csp-report.ts';
 import { QueueService } from '../infra/queues.ts';
 import { readAssetPreviews, type AssetReadPreviewDeps } from '../services/asset-read-previews.ts';
 import {
@@ -405,14 +406,16 @@ function normalizeCspOrigin(raw: string | null | undefined): string | null {
  * `previewOrigin`, server-derived embeddable game origins (embeddable community games plus
  * approved external playable H5 embed hosts), and validated HTTPS origins from
  * `STUDIO_CSP_EXTRA_FRAME_ORIGINS` so new embeddable partners can be onboarded via server
- * config without a frontend or desktop release. The CSP remains report-only until ops signs
- * off on flipping to enforcing `Content-Security-Policy`.
+ * config without a frontend or desktop release. Framing is always denied; the full policy
+ * is enforced in test deployments and after production evidence and approval.
  */
 export function buildStudioDocumentSecurityHeaders(
   options: {
+    appOrigin?: string | null;
     previewOrigin?: string | null;
     storagePublicOrigin?: string | null;
     extraFrameOrigins?: string | readonly string[] | null;
+    enforce?: boolean;
   } = {},
 ): Record<string, string> {
   const preview = normalizeCspOrigin(options.previewOrigin) ?? '';
@@ -429,6 +432,8 @@ export function buildStudioDocumentSecurityHeaders(
   ]);
   const connectSrc = uniqueSources([
     "'self'",
+    // Model previews fetch locally created, same-origin blob URLs for validated GLB assets.
+    'blob:',
     'https://accounts.google.com/gsi/',
     'http://127.0.0.1:*',
     'http://localhost:*',
@@ -441,9 +446,13 @@ export function buildStudioDocumentSecurityHeaders(
   const mediaSrc = uniqueSources(["'self'", 'data:', 'blob:', 'https:', storageOrigin]);
   const fontSrc = uniqueSources(["'self'", 'data:', 'https:', storageOrigin]);
   return {
-    'Content-Security-Policy-Report-Only': [
+    ...(!options.enforce ? { 'Content-Security-Policy': "frame-ancestors 'none'" } : {}),
+    [options.enforce ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only']: [
       "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/client",
+      // Cloudflare injects this existing Web Analytics beacon at the edge. It posts
+      // to the same-origin /cdn-cgi/rum endpoint; remove the source if injection is disabled.
+      // Local model-viewer Draco/Basis decoders require Wasm compilation, not JavaScript eval.
+      "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://accounts.google.com/gsi/client https://static.cloudflareinsights.com/beacon.min.js https://static.cloudflareinsights.com/beacon.min.js/",
       "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
       `frame-src ${frameSrc}`,
       `connect-src ${connectSrc}`,
@@ -453,7 +462,13 @@ export function buildStudioDocumentSecurityHeaders(
       "worker-src 'self' blob:",
       "base-uri 'self'",
       "form-action 'self'",
+      "object-src 'none'",
+      "frame-ancestors 'none'",
+      `report-uri ${STUDIO_CSP_REPORT_PATH}`,
+      "report-to studio-csp",
     ].join('; '),
+    'Reporting-Endpoints': `studio-csp="${normalizeCspOrigin(options.appOrigin) ?? ''}${STUDIO_CSP_REPORT_PATH}"`,
+    'X-Frame-Options': 'DENY',
     'Permissions-Policy': 'identity-credentials-get=(self "https://accounts.google.com")',
     'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
@@ -3826,9 +3841,11 @@ export function createApiApp(deps: CreateApiAppDeps): {
     });
   }
   const studioDocumentSecurityHeaders = buildStudioDocumentSecurityHeaders({
+    appOrigin: appOriginUrl.origin,
     previewOrigin: previewHostIsolationEnabled && previewOriginUrl ? previewOriginUrl.origin : null,
     storagePublicOrigin: normalizeCspOrigin(config.S3_PUBLIC_ENDPOINT ?? config.S3_ENDPOINT),
     extraFrameOrigins: parsedExtraFrameOrigins.origins,
+    enforce: config.STUDIO_CSP_ENFORCE,
   });
   const corsAllowedOrigins = resolveApiCorsAllowedOrigins(config);
   const corsAllowedOriginSet = new Set(corsAllowedOrigins);
@@ -4145,6 +4162,10 @@ export function createApiApp(deps: CreateApiAppDeps): {
     await next();
     c.res = applyIsolatedPreviewHeaders(c.res, appOriginUrl.origin, corsAllowedOriginSet, requestOrigin);
   });
+
+  app.route(STUDIO_CSP_REPORT_PATH, cspReportRoutes({
+    logger, limiter: requestRateLimiter, trustProxyHops: config.TRUST_PROXY_HOPS, appOrigin: appOriginUrl.origin,
+  }));
 
   // Signal keep-alive clients and upstream proxies to release TCP sockets once shutdown starts.
   app.use('*', async (c, next) => {

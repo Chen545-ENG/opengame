@@ -5127,6 +5127,7 @@ describe('Cloud API Entrypoint — Unified Config & Cookie-less Preview Subdomai
     const blockedRequests: Array<{ method: string; path: string; hostHeader: Record<string, string> }> = [
       { method: 'GET', path: '/motion-api/projects', hostHeader: { Host: 'preview.openmotion.test' } },
       { method: 'GET', path: '/auth/me', hostHeader: { Host: 'preview.openmotion.test' } },
+      { method: 'POST', path: '/api/security/csp-report', hostHeader: { Host: 'preview.openmotion.test' } },
       { method: 'POST', path: '/oauth/token', hostHeader: { Host: 'preview.openmotion.test' } },
       { method: 'POST', path: '/mcp', hostHeader: { 'X-Forwarded-Host': 'preview.openmotion.test' } },
       { method: 'GET', path: `/api/projects/${projectA}/files/index.html`, hostHeader: { Host: 'preview.openmotion.test' } },

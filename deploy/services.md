@@ -98,6 +98,7 @@ All runtime variables are validated strictly by [`src/infra/config.ts`](../src/i
 | --- | --- | --- |
 | `APP_PUBLIC_ORIGIN` | `http://127.0.0.1:4173` | Canonical external origin for OAuth metadata, MCP URLs, S3 CORS, and CSRF checks. |
 | `PREVIEW_PUBLIC_ORIGIN` | *(empty)* | Optional cookie-less preview origin (e.g. `https://preview.openmotion.example.com`). When configured on a distinct host, `api` isolates preview iframes from session cookies and blocks `/motion-api/*`, `/auth/*`, `/oauth/*`, `/mcp`, and mutations with `403 PREVIEW_ORIGIN_ISOLATED`. Leave empty for single-host local Compose dev. |
+| `STUDIO_CSP_ENFORCE` | Test cloud deployments: true; otherwise false | Enforce the existing Studio document CSP. Requires HTTPS app, preview and public share origins, with all executable content on hostnames distinct from the app. Anti-framing is enforced even in report-only mode. Enable in production only after reviewing CSP violation counts and testing the relevant browser journeys. Reports go to the same-origin `/api/security/csp-report`, which logs only the normalized directive and blocked resource origin (bounded and rate-limited). |
 | `PREVIEW_TOKEN_TTL_SEC` | `900` | Lifetime (seconds) of HS256 project-scoped preview tokens minted by `POST /api/projects/:id/preview-token`. |
 | `AUTH_MODE` | `dev` | `dev` for local Compose; `oidc` required in production (`NODE_ENV=production` refuses `AUTH_MODE=dev` unless `ALLOW_INSECURE_DEV_AUTH=true`). |
 | `DEV_PAT` | `om_pat_devlocal_...` | Synthetic local Bearer token for `/mcp` when `AUTH_MODE=dev`. |

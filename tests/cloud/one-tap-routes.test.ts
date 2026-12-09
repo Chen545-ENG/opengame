@@ -1703,10 +1703,11 @@ describe('Same-Origin Google One Tap & Upgrade Handoff Routes', () => {
       assert.equal(sent.get(promptAfterLogout.event_id)?.account_id, null);
       assert.doesNotMatch(JSON.stringify(sink.events), /usr_spoofed_victim|app_user_id/);
 
-      // Item 13: Studio main HTML document reports (not enforces) the GIS CSP and enforces Permissions-Policy and compatible COOP
+      // Item 13: Studio main HTML reports GIS policy, denies framing and enforces Permissions-Policy and compatible COOP
       const htmlRes = await app.request('/');
       assert.equal(htmlRes.status, 200);
-      assert.equal(htmlRes.headers.get('content-security-policy'), null);
+      assert.equal(htmlRes.headers.get('content-security-policy'), "frame-ancestors 'none'");
+      assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY');
       const csp = htmlRes.headers.get('content-security-policy-report-only') ?? '';
       assert.match(csp, /script-src[^;]*https:\/\/accounts\.google\.com\/gsi\/client/);
       assert.match(csp, /style-src[^;]*https:\/\/accounts\.google\.com\/gsi\/style/);
@@ -2586,7 +2587,8 @@ describe('Same-Origin Google One Tap & Upgrade Handoff Routes', () => {
     const injectedHeaders = buildStudioDocumentSecurityHeaders({
       storagePublicOrigin: "http://127.0.0.1:9000; script-src 'unsafe-eval'",
     });
-    assert.doesNotMatch(injectedHeaders['Content-Security-Policy-Report-Only']!, /unsafe-eval/);
+    assert.doesNotMatch(injectedHeaders['Content-Security-Policy-Report-Only']!, /'unsafe-eval'/);
+    assert.equal(injectedHeaders['Content-Security-Policy-Report-Only'], buildStudioDocumentSecurityHeaders()['Content-Security-Policy-Report-Only']);
 
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'om-csp-privacy-rl-'));
     try {
