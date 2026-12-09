@@ -722,6 +722,44 @@ test('cloud turn: a design project the Agent changed becomes one Agent version a
   });
 }));
 
+test('cloud turn: a design project the Agent created but did not edit is presented once, without a version (OPEND-6489)', () => fixture(async store => {
+  const pilot = new FakePilot();
+  await cloudService(store, pilot, async ({ service, runtime }) => {
+    const designs = designProjectsFor(store.directory);
+    const chat = await service().create({ engine: 'codex', permissionMode: 'on-request' });
+    let projectId = '';
+
+    const turn = async (requestId: string, during?: () => Promise<void>) => {
+      await service().start(chat.id, { requestId, text: 'Use this template as it is' }, runtime);
+      await until(() => pilot.inputs.has(pilotInputRequestId(chat.id, requestId)), `Pilot holds input ${requestId}`);
+      await during?.();
+      pilot.emit(reply(requestId, 'Created.'));
+      // Pilot reports no revision: the Agent wrote nothing to the new project.
+      pilot.finish(pilotInputRequestId(chat.id, requestId), 'completed', null, {});
+      return service().waitForChat(chat.id);
+    };
+
+    // The Agent creates the project from a template during the turn and stops there.
+    const created = await turn('req-1', async () => {
+      const project = await designs.create({ requestId: 'og-agent:template', title: 'Dashboard', templateId: 'dashboard' });
+      projectId = project.id;
+      await chatProjectStoreFor(store.directory).add(chat.id, { studio: 'design', projectId, shelfProjectId: 'shelf-new', access: 'rw' });
+      // The create call mounts it into the running session.
+      const config = pilot.sessionConfig as { projects?: { shelfProjectId: string; name: string; access: 'rw' | 'ro' }[] };
+      config.projects = [...config.projects ?? [], { shelfProjectId: 'shelf-new', name: projectId, access: 'rw' }];
+    });
+    const versions = (await designs.listVersions(projectId)).versions.length;
+    const card = created.artifacts.find(item => item.id === `design:${projectId}`);
+    assert.equal(card?.kind, 'design-project', 'the new project opens in the conversation');
+    assert.equal(card?.revision, (await designs.get(projectId)).revision);
+
+    // The next turn changes nothing: the project is already shown, so it is neither presented again nor versioned.
+    const next = await turn('req-2');
+    assert.equal(next.artifacts.find(item => item.id === `design:${projectId}`)?.presentedAt, card?.presentedAt);
+    assert.equal((await designs.listVersions(projectId)).versions.length, versions);
+  });
+}));
+
 /** A stand-in for the browser's event stream that keeps the frames the service writes. */
 function streamRecorder() {
   const frames: { id?: string; event: string; data: string }[] = [];

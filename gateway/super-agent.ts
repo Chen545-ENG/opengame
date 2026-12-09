@@ -6796,20 +6796,24 @@ export class SuperAgentConversations {
    * After a completed Pilot turn, records each design project the conversation edits whose Shelf project Pilot
    * reported a revision for as an Agent version, and presents it when its files changed (OPEND-6489). The Agent
    * edits a design project's mounted files directly, so this is where its work becomes a version and a card.
+   * A design project the conversation has not shown yet, such as one the Agent created from a template without
+   * editing it, is presented once even though nothing changed, so it opens as it did when the page created it.
    */
   private async deliverPilotDesigns(active: ActiveSuperAgentChat, outcome: Extract<PilotTurnOutcome, { state: 'idle' }>) {
-    const { revisions } = outcome;
-    if (!revisions || !Object.keys(revisions).length) return;
+    const revisions = outcome.revisions ?? {};
     const projects = await chatProjectStoreFor(this.store.directory).list(active.chat.id).catch(error => {
       console.warn('[super-agent] Could not read the conversation projects for delivery', { chatId: active.chat.id, error: (error as Error)?.message });
       return [];
     });
     const designs = designProjectsFor(this.store.directory);
     for (const project of projects) {
-      if (project.studio !== 'design' || project.access !== 'rw' || !project.shelfProjectId || !revisions[project.shelfProjectId]) continue;
+      if (project.studio !== 'design') continue;
+      const shown = active.chat.artifacts.some(item => item.kind === 'design-project' && item.projectId === project.projectId);
+      const edited = project.access === 'rw' && Boolean(project.shelfProjectId && revisions[project.shelfProjectId]);
+      if (shown && !edited) continue;
       try {
-        const { version } = await designs.recordAgentChange(project.projectId);
-        if (!version) continue;
+        const version = edited ? (await designs.recordAgentChange(project.projectId)).version : null;
+        if (shown && !version) continue;
         await this.presentChatArtifact(active, await this.resolvePresentedArtifact({ kind: 'design-project', projectId: project.projectId }), false);
       } catch (error) {
         console.warn('[super-agent] Pilot design delivery failed', { projectId: project.projectId, error: (error as Error)?.message });
