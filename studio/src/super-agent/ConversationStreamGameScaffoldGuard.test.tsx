@@ -4,7 +4,7 @@
 // - Explicit template remixes still pre-scaffold (built-in Game templates even when signed out;
 //   external Game, Design, and Motion templates gated on engineReadyForScaffold).
 // - Failed external Game template sends clean up the draft and suppress game_create_result.
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { GameCard } from '../../../shared/game-contract';
@@ -739,4 +739,163 @@ it('in the cloud, never pre-creates a game draft or template copy on explicit ad
   } finally {
     setCachedCloudDisklessMode(null);
   }
+});
+
+function deferredResponse() {
+  let resolve!: (value: Response) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function scaffoldedGame(gameId: string, title: string) {
+  return {
+    id: gameId,
+    title,
+    description: title,
+    genre: 'racing',
+    style: null,
+    setting: null,
+    multiplayer: false,
+    maxPlayers: 1,
+    orientation: 'landscape',
+    playableAd: false,
+    status: 'draft',
+    cover: null,
+    playUrl: `/api/games/${gameId}/play/index.html`,
+    plays: 0,
+    likes: 0,
+    dislikes: 0,
+    reaction: 0,
+    favorite: false,
+    source: 'mine',
+    remixOf: null,
+    controls: '',
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:00:00.000Z',
+  };
+}
+
+it('unlocks the new composer scope when it switches away from a pending game scaffold, and a late settlement cannot clear the newer scaffold (OPEND-6676)', async () => {
+  const firstCreate = deferredResponse();
+  const secondCreate = deferredResponse();
+  const createCalls: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST' && /\/cloud-api\/games\/?$/.test(url)) {
+      createCalls.push(url);
+      return createCalls.length === 1 ? firstCreate.promise : secondCreate.promise;
+    }
+    if (url.includes('/cloud-api/games')) {
+      return new Response(JSON.stringify({ games: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }));
+
+  const sends: { text: string; meta?: Record<string, unknown> }[] = [];
+  let switchScope!: () => void;
+
+  function Harness() {
+    const [scopeKey, setScopeKey] = useState(0);
+    const [draftSeed, setDraftSeed] = useState<{ id: number; text: string }>({ id: 1, text: 'Remix Orb Dash in neon space' });
+    const [gameTemplateSeed, setGameTemplateSeed] = useState<{ id: number; game: GameCard }>({ id: 10, game: externalCommunityTemplate });
+    switchScope = () => {
+      setScopeKey(key => key + 1);
+      setDraftSeed({ id: 2, text: 'Make a second neon remix' });
+      setGameTemplateSeed({ id: 11, game: externalCommunityTemplate });
+    };
+    return (
+      <I18nProvider initialLocale="en">
+        <ConversationStream
+          active
+          chat={null}
+          composerScopeKey={scopeKey}
+          requestedMode="game"
+          loading={false}
+          loadFailed={false}
+          sending={false}
+          sidebarOpen={false}
+          viewerOpen={false}
+          counts={null}
+          attachments={[]}
+          draftSeed={draftSeed}
+          gameTemplateSeed={gameTemplateSeed}
+          agents={[{ id: 'codex', label: 'Codex', icon: 'codex', installed: true, auth: 'signed-in', models: [] }]}
+          selection={{ engine: 'codex', model: 'default', reasoning: 'default' }}
+          permissionMode="auto"
+          onRetryLoad={vi.fn()}
+          onOpenSidebar={vi.fn()}
+          onToggleViewer={vi.fn()}
+          onRenameChat={vi.fn()}
+          onChangeSelection={vi.fn()}
+          onChangePermissionMode={vi.fn()}
+          onSend={async (text, meta) => {
+            sends.push({ text, meta: meta as Record<string, unknown> });
+            return true;
+          }}
+          onStop={vi.fn()}
+          onApprove={vi.fn()}
+          onAttachmentsChange={vi.fn()}
+          onOpenArtifactId={vi.fn()}
+          onOpenFilePath={vi.fn()}
+          onOpenWebUrl={vi.fn()}
+          onCopyText={vi.fn()}
+          onOpenAgentSettings={vi.fn()}
+          onOpenMcp={vi.fn()}
+          onError={vi.fn()}
+        />
+      </I18nProvider>
+    );
+  }
+
+  act(() => { root!.render(<Harness />); });
+  await flush();
+
+  const sendBtn = () => container!.querySelector<HTMLButtonElement>('.om-sa-send-btn')!;
+  expect(sendBtn().hasAttribute('data-sending')).toBe(false);
+
+  // First scope starts a scaffold (`copy`/`create`) that stays pending.
+  await clickSend();
+  expect(createCalls).toHaveLength(1);
+  expect(sendBtn().hasAttribute('data-sending')).toBe(true);
+
+  // Switching tasks while it is pending must release the locked sending state immediately.
+  await act(async () => { switchScope(); });
+  await flush();
+  expect(sendBtn().hasAttribute('data-sending')).toBe(false);
+  expect(sendBtn().disabled).toBe(false);
+
+  // The new scope starts its own scaffold, which is also pending.
+  await clickSend();
+  expect(createCalls).toHaveLength(2);
+  expect(sendBtn().hasAttribute('data-sending')).toBe(true);
+
+  // Settling the abandoned first scaffold must not unlock the newer scope's scaffold.
+  await act(async () => {
+    firstCreate.resolve(Response.json({
+      game: scaffoldedGame('stale-scaffold-001', 'Stale scaffold'),
+      agentInstruction: 'Build stale scaffold',
+    }, { status: 201 }));
+  });
+  await flush();
+  await flush();
+  expect(sendBtn().hasAttribute('data-sending')).toBe(true);
+  expect(sends).toHaveLength(0);
+
+  // Only the newer scaffold settles the send.
+  await act(async () => {
+    secondCreate.resolve(Response.json({
+      game: scaffoldedGame('fresh-scaffold-002', 'Fresh scaffold'),
+      agentInstruction: 'Build fresh scaffold',
+    }, { status: 201 }));
+  });
+  await flush();
+  await flush();
+  expect(sendBtn().hasAttribute('data-sending')).toBe(false);
+  expect(sends).toHaveLength(1);
+  expect(sends[0].text).toContain('Make a second neon remix');
 });

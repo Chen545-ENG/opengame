@@ -2759,7 +2759,11 @@ export function ArtifactBrowserPane({
   onOpenAccountSettings?: () => void;
   /** Opens the settings a Super Agent account card points at (account or Model providers). */
   onOpenActionCardSettings?: (card: SuperAgentActionCard, target: 'account' | 'api_key') => void;
-  onAttachBrowserAnnotation?: (attachment: SuperAgentResourceAttachment, sendImmediately?: boolean) => void;
+  onAttachBrowserAnnotation?: (
+    attachment: SuperAgentResourceAttachment,
+    sendImmediately?: boolean,
+    sourceChatId?: string | null,
+  ) => void;
   onNotify?: (message: string, tone?: 'info' | 'error') => void;
   onOpenInDesignStudio: (projectId: string) => void;
   onOpenInMotionStudio: (projectId: string) => void;
@@ -2824,6 +2828,21 @@ export function ArtifactBrowserPane({
   const [pendingWebUrl, setPendingWebUrl] = useState<string | null>(null);
   const [annotateActive, setAnnotateActive] = useState(false);
   const [annotTool, setAnnotTool] = useState<AnnotationOverlayTool>('select');
+  const mountedRef = useRef(true);
+  const chatIdRef = useRef(chatId);
+  chatIdRef.current = chatId;
+  const annotationSessionRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    annotationSessionRef.current += 1;
+    setAnnotateActive(false);
+    setCapturingScreenshot(false);
+  }, [chatId]);
   const [viewModeMenuOpen, setViewModeMenuOpen] = useState(false);
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
   const [webDevicePreset, setWebDevicePreset] = useState<WebDevicePresetId>('responsive');
@@ -3170,22 +3189,29 @@ export function ArtifactBrowserPane({
     sendImmediately: boolean,
   ) => {
     if (!onAttachBrowserAnnotation) return;
+    const sourceChatId = chatId;
+    const session = annotationSessionRef.current;
+    const isStale = () => !mountedRef.current || annotationSessionRef.current !== session || chatIdRef.current !== sourceChatId;
     let screenshotUrl: string | undefined;
     let screenshotPath: string | undefined;
     if (payload.compositedDataUrl) {
       try {
         const uploadDataUrl = await compressAnnotationPngDataUrl(payload.compositedDataUrl);
+        if (isStale()) return;
         const uploaded = await uploadSuperAgentAnnotationImage(
-          chatId,
+          sourceChatId,
           uploadDataUrl,
           effectivePreviewBrowserSessionId,
         );
+        if (isStale()) return;
         screenshotUrl = uploaded.screenshotUrl;
         screenshotPath = uploaded.screenshotPath;
       } catch {
+        if (isStale()) return;
         // Proceed with DOM/element/comment metadata even if screenshot upload fails.
       }
     }
+    if (isStale()) return;
     if (!screenshotUrl) {
       // Some games cannot be captured (the cloud has no browser to take the picture): say what is sent instead.
       onNotify?.(t('The screenshot could not be taken, so only your selection and note are sent.'), 'info');
@@ -3231,7 +3257,7 @@ export function ArtifactBrowserPane({
         ...(resolvedRevision ? { revision: resolvedRevision } : {}),
       },
     };
-    onAttachBrowserAnnotation(attachment, sendImmediately);
+    onAttachBrowserAnnotation(attachment, sendImmediately, sourceChatId);
     setAnnotateActive(false);
   }, [
     onAttachBrowserAnnotation,
@@ -3248,6 +3274,9 @@ export function ArtifactBrowserPane({
 
   const handleCaptureScreenshot = async () => {
     if (!activeArtifact || capturingScreenshot || !onAttachBrowserAnnotation) return;
+    const sourceChatId = chatId;
+    const session = annotationSessionRef.current;
+    const isStale = () => !mountedRef.current || annotationSessionRef.current !== session || chatIdRef.current !== sourceChatId;
     setCapturingScreenshot(true);
     try {
       let dataUrl: string | null = null;
@@ -3264,12 +3293,15 @@ export function ArtifactBrowserPane({
       } else if (previewCaptureRef.current) {
         dataUrl = await previewCaptureRef.current();
       }
+      if (isStale()) return;
       if (!dataUrl) {
         throw new Error(t('Could not capture screenshot'));
       }
 
       const uploadDataUrl = await compressAnnotationPngDataUrl(dataUrl);
-      const uploaded = await uploadSuperAgentAnnotationImage(chatId, uploadDataUrl, effectivePreviewBrowserSessionId);
+      if (isStale()) return;
+      const uploaded = await uploadSuperAgentAnnotationImage(sourceChatId, uploadDataUrl, effectivePreviewBrowserSessionId);
+      if (isStale()) return;
       const screenshotUrl = uploaded.screenshotUrl;
       const screenshotPath = uploaded.screenshotPath;
       const safePageUrl = sanitizeGamePreviewPageUrl(pageUrl);
@@ -3300,11 +3332,15 @@ export function ArtifactBrowserPane({
           ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
           ...(resolvedRevision ? { revision: resolvedRevision } : {}),
         },
-      }, false);
+      }, false, sourceChatId);
     } catch (err) {
-      onNotify?.(err instanceof Error ? err.message : t('Could not capture screenshot'), 'error');
+      if (!isStale()) {
+        onNotify?.(err instanceof Error ? err.message : t('Could not capture screenshot'), 'error');
+      }
     } finally {
-      setCapturingScreenshot(false);
+      if (!isStale()) {
+        setCapturingScreenshot(false);
+      }
     }
   };
 
@@ -3341,7 +3377,7 @@ export function ArtifactBrowserPane({
         ...(activeArtifact.projectId ? { projectId: activeArtifact.projectId } : {}),
         ...(resolvedRevision ? { revision: resolvedRevision } : {}),
       },
-    }, sendImmediately);
+    }, sendImmediately, chatId);
   };
 
   const handleClearConsole = () => {
@@ -5311,7 +5347,9 @@ export function ArtifactBrowserPane({
               }}
               captureRef={previewCaptureRef}
               onConsoleEntry={pushActivePreviewConsoleEntry}
-              onAttachToChat={onAttachBrowserAnnotation}
+              onAttachToChat={onAttachBrowserAnnotation
+                ? (attachment, sendImmediately) => onAttachBrowserAnnotation(attachment, sendImmediately, chatId)
+                : undefined}
               onAttachFile={filePath => {
                 const base = filePath.split('/').pop() || filePath;
                 onAttachBrowserAnnotation?.({
@@ -5321,7 +5359,7 @@ export function ArtifactBrowserPane({
                   subtitle: `${activeArtifact.title} · ${filePath}`,
                   filePath,
                   artifactId: activeArtifact.id,
-                }, false);
+                }, false, chatId);
               }}
               onNotify={onNotify}
             />
@@ -5341,7 +5379,9 @@ export function ArtifactBrowserPane({
             collapseProjectListOnOpen={collapseMotionProjectListOnOpen}
             requestedFile={requestedCodeFile?.artifactId === activeArtifact.id ? { path: requestedCodeFile.path, seq: requestedCodeFile.seq } : null}
             onSnapshotChange={setMotionSnapshot}
-            onAttachAnnotation={onAttachBrowserAnnotation}
+            onAttachAnnotation={onAttachBrowserAnnotation
+              ? (attachment, sendImmediately) => onAttachBrowserAnnotation(attachment, sendImmediately, chatId)
+              : undefined}
             onNotify={onNotify}
           />
         ) : activeArtifact.kind === 'motion-export' && activeArtifact.downloadUrl ? (

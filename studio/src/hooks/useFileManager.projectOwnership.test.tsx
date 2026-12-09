@@ -43,15 +43,21 @@ function useTestFileManager(projectId: string, showToast = vi.fn()) {
 
 async function mountTestFileManager(projectId = "project-a", showToast = vi.fn()) {
   const captured: { manager: ReturnType<typeof useFileManager> | null } = { manager: null };
-  function Probe() {
-    captured.manager = useTestFileManager(projectId, showToast);
+  function Probe({ activeProjectId }: { activeProjectId: string }) {
+    captured.manager = useTestFileManager(activeProjectId, showToast);
     return null;
   }
   const root = createRoot(document.createElement("div"));
-  await act(async () => root.render(<Probe />));
+  await act(async () => root.render(<Probe activeProjectId={projectId} />));
   const manager = captured.manager;
   if (!manager) throw new Error("file manager did not render");
-  return { get manager() { return captured.manager!; }, root };
+  return {
+    get manager() { return captured.manager!; },
+    root,
+    rerender: async (nextProjectId: string) => {
+      await act(async () => root.render(<Probe activeProjectId={nextProjectId} />));
+    },
+  };
 }
 
 async function mountOverwriteRequest(response: Response) {
@@ -352,6 +358,44 @@ it("retains selected files on native preparation refusal and imports them only o
   await act(async () => { await mounted.manager.retryPendingImport(); });
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(mounted.manager.pendingImport).toBeNull();
+  await act(async () => mounted.root.unmount());
+  vi.unstubAllGlobals();
+});
+
+it("aborts in-flight project uploads and suppresses error toasts when switching projects (OPEND-6676)", async () => {
+  let capturedSignal: AbortSignal | undefined;
+  let rejectUpload!: (err: Error) => void;
+  const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+    if (url.includes("/upload")) {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        rejectUpload = reject;
+      });
+    }
+    return Promise.resolve(Response.json({ files: [] }, { status: 200 }));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  const showToast = vi.fn();
+  const mounted = await mountTestFileManager("project-a", showToast);
+
+  let uploadPromise!: Promise<string[]>;
+  act(() => {
+    uploadPromise = mounted.manager.uploadProjectFiles([new File(["hello"], "note.txt", { type: "text/plain" })]);
+  });
+  await act(async () => { await Promise.resolve(); });
+
+  expect(capturedSignal).toBeInstanceOf(AbortSignal);
+  expect(capturedSignal?.aborted).toBe(false);
+
+  // Switch active project while the upload for project-a is still in flight.
+  await mounted.rerender("project-b");
+  expect(capturedSignal?.aborted).toBe(true);
+
+  rejectUpload(new DOMException("Aborted", "AbortError"));
+  await act(async () => { await uploadPromise; });
+
+  expect(showToast).not.toHaveBeenCalled();
   await act(async () => mounted.root.unmount());
   vi.unstubAllGlobals();
 });

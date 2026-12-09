@@ -2415,6 +2415,145 @@ it('dispatches existing-chat handoffs only to the matching loaded conversation',
   expect(onChatIdChange).not.toHaveBeenCalled();
 });
 
+/** Shared harness for a pending auto-send handoff whose chat creation resolves after a scope switch. */
+function setUpPendingAutoSendHandoffCreate() {
+  const otherChat: SuperAgentChat = {
+    ...sampleChat,
+    id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    title: 'Conversation opened while creating',
+    intent: 'game',
+    state: 'idle',
+    messages: [],
+    artifacts: [],
+    approvals: [],
+  };
+  const handoffChat: SuperAgentChat = {
+    ...sampleChat,
+    id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    title: 'Handoff conversation',
+    intent: 'game',
+    state: 'idle',
+    messages: [],
+    artifacts: [],
+    approvals: [],
+  };
+  const chatPath = `${SUPER_AGENT_API}/chats`;
+  const onChatIdChange = vi.fn();
+  const turns: Record<string, any>[] = [];
+  let createStarted = false;
+  let settleCreate!: (value: Response) => void;
+  let failCreate!: (reason?: unknown) => void;
+  const createResponse = new Promise<Response>((resolve, reject) => {
+    settleCreate = resolve;
+    failCreate = reject;
+  });
+  const fallbackFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/agent-runtimes')) {
+      const agent = { id: 'codex', label: 'Codex', installed: true, auth: 'signed-in', models: [{ id: 'gpt-5', label: 'GPT-5' }] };
+      return Response.json({
+        runtimes: [{ id: 'pilot', kind: 'cloud', status: 'online', name: 'Cloud', agents: [agent], runnableAgentIds: ['codex'] }],
+      });
+    }
+    if (url === chatPath && init?.method === 'POST') {
+      createStarted = true;
+      return createResponse;
+    }
+    if (url === `${chatPath}/${handoffChat.id}/turn` && init?.method === 'POST') {
+      turns.push(JSON.parse(String(init.body)));
+      return Response.json({ conversation: { ...handoffChat, state: 'running' } });
+    }
+    if (url === `${chatPath}/${otherChat.id}`) return Response.json({ conversation: otherChat });
+    return fallbackFetch(input, init);
+  };
+  const render = (chatId: string | null) => act(async () => root.render(
+    <I18nProvider initialLocale="en">
+      <SuperAgentWorkspace active chatId={chatId} onChatIdChange={onChatIdChange}
+        onOpenDesignProject={vi.fn()} onOpenMotionProject={vi.fn()} onOpenAsset={vi.fn()}
+        onOpenBrandKit={vi.fn()} onOpenAgentSettings={vi.fn()} onOpenMcp={vi.fn()}
+      />
+    </I18nProvider>,
+  ));
+  return {
+    otherChat,
+    handoffChat,
+    onChatIdChange,
+    turns,
+    render,
+    title: () => container.querySelector('.om-sa-stream-title')?.textContent,
+    createStarted: () => createStarted,
+    settleCreate: (value: Response) => settleCreate(value),
+    failCreate: (reason?: unknown) => failCreate(reason ?? new Error('Super Agent service unavailable')),
+  };
+}
+
+const pendingAutoSendArtifact = {
+  id: 'handoff-artifact',
+  kind: 'game-project' as const,
+  projectId: 'handoff-game',
+  title: 'Handoff game',
+  url: '/motion-api/games/handoff-game/play/index.html',
+};
+
+it('leaves a chat created by a pending auto-send handoff unrouted when the user opens another conversation first (OPEND-6676)', async () => {
+  clearSuperAgentCache();
+  const harness = setUpPendingAutoSendHandoffCreate();
+
+  await harness.render(null);
+  await act(async () => queueSuperAgentHandoff({
+    autoSend: true, mode: 'game', prompt: 'Build the handoff game', initialArtifact: pendingAutoSendArtifact,
+  }));
+  await vi.waitFor(() => expect(harness.createStarted()).toBe(true));
+
+  // The user opens another conversation while the handoff chat is still being created.
+  await harness.render(harness.otherChat.id);
+  await vi.waitFor(() => expect(harness.title()).toBe(harness.otherChat.title));
+
+  await act(async () => { harness.settleCreate(Response.json({ conversation: harness.handoffChat })); });
+  await flush();
+  await flush();
+
+  // A create that resolves after the switch must not pull the user into the created chat.
+  expect(harness.title()).toBe(harness.otherChat.title);
+  expect(harness.onChatIdChange).not.toHaveBeenCalled();
+  // The requested turn still runs in the created chat; only the UI routing is withheld.
+  expect(harness.turns.map(turn => turn.text)).toEqual(['Build the handoff game']);
+});
+
+it('does not restore a failed auto-send handoff draft into the conversation opened while it was pending (OPEND-6676)', async () => {
+  clearSuperAgentCache();
+  const harness = setUpPendingAutoSendHandoffCreate();
+
+  await harness.render(null);
+  await act(async () => queueSuperAgentHandoff({
+    autoSend: true,
+    mode: 'game',
+    prompt: 'Build the handoff game from the brief',
+    attachments: [{
+      kind: 'file', id: 'att-handoff', title: 'handoff-brief.md',
+      filePath: 'handoff-brief.md', mimeType: 'text/markdown', sizeBytes: 12,
+    }],
+    initialArtifact: pendingAutoSendArtifact,
+  }));
+  await vi.waitFor(() => expect(harness.createStarted()).toBe(true));
+
+  await harness.render(harness.otherChat.id);
+  await vi.waitFor(() => expect(harness.title()).toBe(harness.otherChat.title));
+
+  await act(async () => { harness.failCreate(new Error('Super Agent service unavailable')); });
+  await flush();
+  await flush();
+
+  // The stale failure must not inject the old handoff prompt, attachments or error into the new chat.
+  expect(harness.title()).toBe(harness.otherChat.title);
+  expect(getComposerEditor(container).textContent?.trim() ?? '').toBe('');
+  expect(container.textContent).not.toContain('handoff-brief.md');
+  expect(container.textContent).not.toContain('Build the handoff game from the brief');
+  expect(container.textContent).not.toContain('Super Agent service unavailable');
+  expect(harness.onChatIdChange).not.toHaveBeenCalled();
+});
+
 it('binds a standalone publish session to the conversation holding the game and routes TapTap back to it', async () => {
   clearSuperAgentCache();
   resetGamePublishStore();

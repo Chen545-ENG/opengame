@@ -948,7 +948,7 @@ describe('ArtifactBrowserPane Game Studio mode', () => {
       annotation: expect.objectContaining({
         consoleErrors: [expect.stringContaining('Game scene failed'), expect.stringContaining('Asset request failed')],
       }),
-    }), true);
+    }), true, 'chat-game-1');
 
     const clear = [...drawer().querySelectorAll('button')].find(button => button.textContent === 'Clear')!;
     await act(async () => clear.click());
@@ -1309,6 +1309,7 @@ describe('ArtifactBrowserPane Game Studio mode', () => {
         previewUrl: '/cloud-api/super-agent/preview-annotations/preview-session-1/shot-standalone-1.png',
       }),
       false,
+      null,
     );
 
     // Transition chatId from null -> real UUID while local preview web tab stays open
