@@ -268,6 +268,7 @@ import { hasMinRole, hasScope, requireProgrammaticEdit, type AuthContext } from 
 import { CloudError, featureDeferredP2, isCloudError } from '../contracts/errors.ts';
 import type { PilotTurnStores } from '../contracts/pilot-turns.ts';
 import type { StoragePort } from '../contracts/storage.ts';
+import { readRetrySaveRequestId } from '../contracts/jobs.ts';
 import { createDbHandle, type Database, type DbHandle } from '../db/client.ts';
 import { asInsert, asUpdate } from '../db/helpers.ts';
 import { jobs } from '../db/schema/jobs.ts';
@@ -1915,31 +1916,31 @@ function createCloudMediaJobsPort(deps: {
     if (existing.projectId && auth.authMethod === 'oauth_bearer') {
       await loadProjectOrThrow(deps.db, auth.workspaceId, existing.projectId, { allowTrashed: true, auth });
     }
-    const readRetrySaveRequestId = (row: typeof jobs.$inferSelect): string | null => {
-      const result = row.resultJson;
-      if (result && typeof result === 'object' && !Array.isArray(result)) {
-        const value = (result as Record<string, unknown>).retrySaveRequestId;
-        if (typeof value === 'string' && value.length > 0) return value;
-      }
-      return null;
-    };
     const buildRetrySaveQueueJobId = (row: typeof jobs.$inferSelect): string =>
       `${jobId}__retry_save__${row.claimToken ?? 'init'}__${requestId}`;
 
-    if (
-      existing.state === 'queued' &&
-      existing.stage === 'saving' &&
-      existing.savePending &&
-      existing.remoteId &&
-      readRetrySaveRequestId(existing) === requestId
-    ) {
+    // A replay of the request that already started this retry returns that retry's current job
+    // instead of a conflict, so a client that lost the first response can recover the outcome.
+    const replayRetrySave = async (
+      row: typeof jobs.$inferSelect,
+    ): Promise<Record<string, unknown> | null> => {
+      if (readRetrySaveRequestId(row.resultJson) !== requestId) return null;
+      if (row.state === 'completed') return { job: serializeJob(row) };
+      if (!row.savePending || !row.remoteId) return null;
+      if (row.state === 'running') return { job: serializeJob(row) };
+      if (row.state !== 'queued' || row.stage !== 'saving') return null;
+      // Re-enqueue with the same BullMQ jobId: a no-op when the first enqueue landed, and
+      // recovery when the API process stopped between the PG update and the Redis enqueue.
       await deps.queues.enqueueMediaGenerate(
         'retry_save_generation',
         { jobId, workspaceId: auth.workspaceId },
-        { jobId: buildRetrySaveQueueJobId(existing) },
+        { jobId: buildRetrySaveQueueJobId(row) },
       );
-      return { job: serializeJob(existing) };
-    }
+      return { job: serializeJob(row) };
+    };
+
+    const replayed = await replayRetrySave(existing);
+    if (replayed) return replayed;
     if (!existing.savePending || !existing.remoteId || existing.state !== 'failed') {
       throw new CloudError('INVALID_ARGUMENT', 'Media job does not have a pending save to retry.', {
         status: 409,
@@ -1991,21 +1992,8 @@ function createCloudMediaJobsPort(deps: {
         .from(jobs)
         .where(and(eq(jobs.workspaceId, auth.workspaceId), eq(jobs.id, jobId), eq(jobs.kind, 'media_generate')))
         .limit(1);
-      if (
-        current &&
-        current.state === 'queued' &&
-        current.stage === 'saving' &&
-        current.savePending &&
-        current.remoteId &&
-        readRetrySaveRequestId(current) === requestId
-      ) {
-        await deps.queues.enqueueMediaGenerate(
-          'retry_save_generation',
-          { jobId, workspaceId: auth.workspaceId },
-          { jobId: buildRetrySaveQueueJobId(current) },
-        );
-        return { job: serializeJob(current) };
-      }
+      const replayedCurrent = current ? await replayRetrySave(current) : null;
+      if (replayedCurrent) return replayedCurrent;
       throw new CloudError('INVALID_ARGUMENT', 'Media job does not have a pending save to retry.', {
         status: 409,
         applied: false,
