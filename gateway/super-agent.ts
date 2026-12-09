@@ -4997,7 +4997,11 @@ export class SuperAgentConversations {
           // Images are shown to the model only when it takes them; otherwise they stay files the Agent can use.
           const showImages = preparedAttachments.hasImages
             && await this.cloudModelTakesImages(client ?? pilotClient(), chat.model, startingPilot?.abort.signal);
-          pilotAttachmentList = { handOver: projectId => preparedAttachments.handOver({ projectId, showImages }) };
+          pilotAttachmentList = {
+            hasFiles: preparedAttachments.hasFiles,
+            conversationProject: () => this.conversationAttachmentProject(id),
+            handOver: target => preparedAttachments.handOver({ ...(target ? { target } : {}), showImages }),
+          };
           motionTitles = preparedAttachments.motionTitles;
         }
       } else {
@@ -6822,6 +6826,13 @@ export class SuperAgentConversations {
         }
       },
     };
+  }
+
+  /** The Shelf project of a conversation's own attachments, for a cloud conversation without a game (OPEND-6562). */
+  private async conversationAttachmentProject(chatId: string): Promise<string> {
+    const shelf = this.shelfAttachmentStore();
+    if (!shelf) throw new CloudTurnError(503, 'attachments_unavailable', ATTACHMENT_MESSAGES.unavailable);
+    return shelf.conversationProject(chatId);
   }
 
   /**
