@@ -6,6 +6,7 @@ import { V2_COOKIE_NAMES, V2_HEADER_NAMES } from '../../tracking/v2/enums.ts';
 import { normalizeStudio, normalizeWorkType, sanitizeV2EntityId, sanitizeV2ShortText, sanitizeV2Uuid } from '../../tracking/v2/contract.ts';
 import type { AppConfig } from '../infra/config.ts';
 import { createLogger } from '../infra/logger.ts';
+import type { WindowedRateLimiter } from '../infra/request-rate-limit.ts';
 import { recordPilotGrantToken } from '../observability/metrics.ts';
 import { isUuid } from '../../shared/project-validation.ts';
 import {
@@ -15,7 +16,8 @@ import {
   sanitizeAuthPopupAttemptId,
   type AuthPopupStatus,
 } from '../../shared/auth-popup.ts';
-import { amrPilotAuthFromConfig } from './amr-pilot-auth.ts';
+import { amrPilotAuthFromConfig, type AmrPilotAuthClient } from './amr-pilot-auth.ts';
+import { createEmbeddedAuthRoutes, embeddedAuthConfigured, EMBEDDED_AUTH_COOKIE, revokeEmbeddedAttempt } from './embedded-auth.ts';
 import { isAmrOneTapError, type AmrOneTapAttribution, type AmrOneTapError } from './amr-identity.ts';
 import {
   DESKTOP_OIDC_CTX_TTL_SEC,
@@ -513,6 +515,8 @@ export async function readOAuthTokenRequest(c: Context): Promise<{
 }
 
 export interface AuthRoutesDeps extends AuthMiddlewareDeps {
+  amrPilotAuth?: AmrPilotAuthClient;
+  authRateLimiter?: WindowedRateLimiter;
   oauth21?: OAuth21Config;
   cloudTracking?: CloudTrackingHandle;
   onBrowserLogout?: (sessionKey: string) => Promise<void>;
@@ -616,7 +620,7 @@ function parseAuthAttributionCookie(raw: string | undefined): {
  * - `/motion-api/tokens` (GET/POST), `/motion-api/tokens/:id` (DELETE)
  */
 export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
-  const amrPilotAuth = amrPilotAuthFromConfig(deps.config);
+  const amrPilotAuth = deps.amrPilotAuth ?? amrPilotAuthFromConfig(deps.config);
   const app = new Hono<AuthEnv>();
   const oauthCfg = deps.oauth21 ?? buildOAuth21Config(deps.config);
   const oauthLog = createLogger({ bindings: { component: 'oauth' } });
@@ -701,6 +705,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
   };
   const localRevokedBindings = new Map<string, number>();
   const localUserLogoutEpochs = new Map<string, number>();
+  const loginBarrierTtlSec = embeddedAuthConfigured(deps.config) ? Math.max(600, ONETAP_CTX_TTL_SEC) : ONETAP_CTX_TTL_SEC;
   const revokedBindingCacheKey = oneTapRevokedBindingCacheKey;
   const userLogoutEpochCacheKey = oneTapUserLogoutEpochCacheKey;
 
@@ -728,10 +733,10 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
   const recordUserLogoutBarrier = async (userId: string): Promise<void> => {
     const epoch = nextBarrierEpoch();
     if (deps.cache) {
-      await deps.cache.set(userLogoutEpochCacheKey(userId), String(epoch), ONETAP_CTX_TTL_SEC);
+      await deps.cache.set(userLogoutEpochCacheKey(userId), String(epoch), loginBarrierTtlSec);
       return;
     }
-    const cutoffEpoch = (Date.now() - ONETAP_CTX_TTL_SEC * 1000) * 1000;
+    const cutoffEpoch = (Date.now() - loginBarrierTtlSec * 1000) * 1000;
     for (const [key, recordedEpoch] of localUserLogoutEpochs.entries()) {
       if (recordedEpoch < cutoffEpoch) {
         localUserLogoutEpochs.delete(key);
@@ -747,13 +752,28 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
     }
     const localEpoch = localUserLogoutEpochs.get(userId);
     if (localEpoch === undefined) return false;
-    const cutoffEpoch = (Date.now() - ONETAP_CTX_TTL_SEC * 1000) * 1000;
+    const cutoffEpoch = (Date.now() - loginBarrierTtlSec * 1000) * 1000;
     if (localEpoch < cutoffEpoch) {
       localUserLogoutEpochs.delete(userId);
       return false;
     }
     return localEpoch > startedEpoch;
   };
+
+  if (embeddedAuthConfigured(deps.config) && deps.cache?.getdel && deps.amrIdentity && amrPilotAuth) {
+    app.route('/auth/embedded', createEmbeddedAuthRoutes({
+      config: deps.config, cache: deps.cache, store: deps.store, identity: deps.amrIdentity, pilot: amrPilotAuth, limiter: deps.authRateLimiter,
+      cancelSilent: async cookies => {
+        await cancelPendingSilentSignIns(cookies);
+        for (const [name, value] of Object.entries(cookies)) {
+          if (name === ONETAP_CTX_COOKIE_NAME || name.startsWith(ONETAP_CTX_COOKIE_PREFIX)) {
+            await revokeOneTapBinding(sha256Hex(value));
+          }
+        }
+      }, rotateIntent: rotateSignInIntent,
+      nextEpoch: nextBarrierEpoch, loggedOut: hasUserLoggedOutSince,
+    }));
+  }
 
   // -------------------------------------------------------------------------
   // RFC 9728 & RFC 8414 Well-Known Metadata
@@ -968,7 +988,18 @@ function renderAuthPopupCallbackResponse(options: {
     if (!deps.oidc) {
       return c.json({ code: 'SERVICE_UNAVAILABLE', error: 'OIDC service is not configured' }, 503);
     }
-    if (!silent) await cancelPendingSilentSignIns(cookies);
+    if (silent && embeddedAuthConfigured(deps.config) && cookies[EMBEDDED_AUTH_COOKIE]) {
+      return c.redirect(silentSignInMissLocation(returnTo), 302);
+    }
+    if (!silent) {
+      await revokeEmbeddedAttempt(deps.cache, cookies);
+      await cancelPendingSilentSignIns(cookies);
+      if (embeddedAuthConfigured(deps.config)) {
+        for (const [name, value] of Object.entries(cookies)) {
+          if (name === ONETAP_CTX_COOKIE_NAME || name.startsWith(ONETAP_CTX_COOKIE_PREFIX)) await revokeOneTapBinding(sha256Hex(value));
+        }
+      }
+    }
     const { authorizationUrl, txCookieValue, state } = await deps.oidc.startLogin(returnTo, {
       popup, popupAttemptId,
       prompt: switchAccount ? 'login' : prompt,
@@ -1305,6 +1336,7 @@ function renderAuthPopupCallbackResponse(options: {
       }
     }
 
+    await revokeEmbeddedAttempt(deps.cache, cookies);
     await cancelPendingSilentSignIns(cookies);
     let cachedIdToken: string | null = null;
     if (rawSession) {
@@ -1402,6 +1434,42 @@ function renderAuthPopupCallbackResponse(options: {
   if (deps.config.AUTH_MODE === 'oidc' && deps.amrIdentity?.isOneTapConfigured()) {
     const amrIdentity = deps.amrIdentity;
     const expectedOrigin = new URL(deps.config.APP_PUBLIC_ORIGIN).origin;
+    const explicitChallengeKey = (bindingHash: string) => `om:onetap:explicit:${bindingHash}`;
+
+    app.post('/auth/one-tap/cancel', async (c) => {
+      c.header('Cache-Control', 'no-store');
+      if (c.req.header('origin') !== expectedOrigin) return c.json({ code: 'ORIGIN_NOT_ALLOWED' }, 403);
+      const challengeId = sanitizeOptionalShortString(c.req.header('x-one-tap-challenge'), 256);
+      if (!challengeId || !deps.cache) return c.body(null, 204);
+      const cookieName = oneTapChallengeCookieName(challengeId);
+      const value = parseCookies(c.req.header('cookie'))[cookieName];
+      if (value && await deps.cache.get(explicitChallengeKey(sha256Hex(value)))) {
+        await revokeOneTapBinding(sha256Hex(value));
+        await deps.cache.del(explicitChallengeKey(sha256Hex(value)));
+        c.header('Set-Cookie', clearCookie(cookieName, secureCookie, '/auth'));
+      }
+      return c.body(null, 204);
+    });
+
+    app.post('/auth/one-tap/finish', async (c) => {
+      c.header('Cache-Control', 'no-store');
+      if (c.req.header('origin') !== expectedOrigin) return c.json({ code: 'ORIGIN_NOT_ALLOWED' }, 403);
+      const challengeId = sanitizeOptionalShortString(c.req.header('x-one-tap-challenge'), 256);
+      const cookies = parseCookies(c.req.header('cookie'));
+      const token = readBrowserSessionToken(cookies);
+      if (!challengeId || !token || !deps.cache) return c.body(null, 204);
+      const cookieName = oneTapChallengeCookieName(challengeId);
+      const value = cookies[cookieName];
+      if (value) {
+        const hash = sha256Hex(value);
+        const binding = await deps.cache.get(oneTapSessionBindingCacheKey(sha256Hex(token)));
+        if (binding && JSON.parse(binding).bindingHash === hash && !await isOneTapBindingRevoked(hash)) {
+          await deps.cache.del(explicitChallengeKey(hash));
+          c.header('Set-Cookie', clearCookie(cookieName, secureCookie, '/auth'));
+        }
+      }
+      return c.body(null, 204);
+    });
 
     app.post('/auth/one-tap/challenge', async (c) => {
       c.header('Cache-Control', 'no-store');
@@ -1456,6 +1524,12 @@ function renderAuthPopupCallbackResponse(options: {
         attemptId = sanitized;
       }
 
+      const explicit = rawBody.explicit === true && embeddedAuthConfigured(deps.config) && Boolean(deps.cache);
+      const embeddedCookie = parseCookies(c.req.header('cookie'))[EMBEDDED_AUTH_COOKIE];
+      if (embeddedAuthConfigured(deps.config) && embeddedCookie && !explicit) {
+        return c.json({ code: 'CHALLENGE_INVALID', message: 'An explicit sign-in is already in progress.' }, 409);
+      }
+
       // Issue an isolated per-challenge binding cookie (Path=/auth) so concurrent cookieless tabs
       // never overwrite each other's challenge bindings, while /auth/logout can revoke all active bindings.
       const ctxToken = randomBase64Url(32);
@@ -1464,11 +1538,12 @@ function renderAuthPopupCallbackResponse(options: {
       try {
         const challenge = await amrIdentity.requestOneTapChallenge({
           expectedOrigin,
-          surface: 'cloud_web',
+          surface: 'motion_web',
           attemptId,
           browserBindingHash,
         });
 
+        if (explicit) await deps.cache!.set(explicitChallengeKey(browserBindingHash), '1', ONETAP_CTX_TTL_SEC);
         const cookieName = oneTapChallengeCookieName(challenge.challengeId);
         const headers = new Headers({
           'content-type': 'application/json; charset=utf-8',
@@ -1571,6 +1646,11 @@ function renderAuthPopupCallbackResponse(options: {
 
       const exchangeStartedEpoch = nextBarrierEpoch();
       const browserBindingHash = sha256Hex(ctxToken);
+      const explicit = Boolean(await deps.cache?.get(explicitChallengeKey(browserBindingHash)));
+      if (embeddedAuthConfigured(deps.config) && cookies[EMBEDDED_AUTH_COOKIE] && !explicit) {
+        c.header('Set-Cookie', clearCookie(matchedCookieName, secureCookie, matchedCookiePath));
+        return c.json({ code: 'CHALLENGE_INVALID', message: 'An explicit sign-in is already in progress.' }, 409);
+      }
       if (await isOneTapBindingRevoked(browserBindingHash)) {
         c.header('Set-Cookie', clearCookie(matchedCookieName, secureCookie, matchedCookiePath));
         return c.json(
@@ -1695,13 +1775,15 @@ function renderAuthPopupCallbackResponse(options: {
           challengeId,
           idToken,
           expectedOrigin,
-          surface: 'cloud_web',
+          surface: 'motion_web',
           browserBindingHash,
           attribution,
           ...(referralCode ? { referralCode } : {}),
           v2Headers,
         });
 
+        const pilotIdentity = await amrPilotAuth?.resolveIdentity(exchanged.authUserId);
+        if (pilotIdentity && !deps.cache) throw new CloudError('AUTH_UNAVAILABLE', 'Unable to save your AMR session.', { status: 503 });
         const { membership } = await amrIdentity.resolveAndProjectLogin(deps.store, {
           authUserId: exchanged.authUserId,
           email: exchanged.email,
@@ -1734,6 +1816,15 @@ function renderAuthPopupCallbackResponse(options: {
           workspaceId: membership.workspace.id,
           ttlSec: DEFAULT_SESSION_TTL_SEC,
         });
+
+        if (pilotIdentity) {
+          try {
+            await deps.cache!.set(amrPilotSessionCacheKey(session.tokenHash), JSON.stringify(pilotIdentity), DEFAULT_SESSION_TTL_SEC);
+          } catch {
+            await revokeBrowserSession(deps.store, { sessionId: session.sessionId });
+            throw new CloudError('AUTH_UNAVAILABLE', 'Unable to save your AMR session.', { status: 503 });
+          }
+        }
 
         // Close the TOCTOU window across both DB session commit AND Redis sessionProof save:
         // check after commit, persist sessionProof, then run a final logout barrier check
@@ -1807,7 +1898,27 @@ function renderAuthPopupCallbackResponse(options: {
             maxAgeSec: DEFAULT_SESSION_TTL_SEC,
           }),
         );
-        headers.append('Set-Cookie', clearCookie(matchedCookieName, secureCookie, matchedCookiePath));
+        if (explicit) {
+          try {
+            await revokeEmbeddedAttempt(deps.cache, cookies);
+            // The original challenge may be near expiry. Keep the binding through account
+            // confirmation so a cancellation after the response still invalidates the session.
+            await deps.cache!.set(explicitChallengeKey(browserBindingHash), '1', ONETAP_CTX_TTL_SEC);
+            if (await isOneTapBindingRevoked(browserBindingHash)) {
+              await revokeBrowserSession(deps.store, { sessionId: session.sessionId });
+              return c.json({ code: 'CHALLENGE_INVALID', message: 'Sign-in was canceled.' }, 409);
+            }
+            headers.append('Set-Cookie', serializeCookie(matchedCookieName, ctxToken, {
+              httpOnly: true, secure: secureCookie, sameSite: 'Lax', path: matchedCookiePath, maxAgeSec: ONETAP_CTX_TTL_SEC,
+            }));
+            headers.append('Set-Cookie', clearCookie(EMBEDDED_AUTH_COOKIE, secureCookie, '/auth'));
+          } catch {
+            await revokeBrowserSession(deps.store, { sessionId: session.sessionId });
+            throw new CloudError('AUTH_UNAVAILABLE', 'Unable to save your AMR session.', { status: 503 });
+          }
+        } else {
+          headers.append('Set-Cookie', clearCookie(matchedCookieName, secureCookie, matchedCookiePath));
+        }
 
         return new Response(
           JSON.stringify({

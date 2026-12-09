@@ -106,6 +106,12 @@ export function useCloudAccountEpoch(): number {
 }
 
 /** True when the cloud shell explicitly declares that Google One Tap is not configured. */
+/** The server advertises this only after the first-party auth security gates pass. */
+export function isEmbeddedAuthEnabled(): boolean {
+  return typeof document !== 'undefined' &&
+    document.querySelector('meta[name="openmotion-auth"]')?.getAttribute('data-embedded-auth') === '1';
+}
+
 export function isCloudOneTapDisabled(): boolean {
   if (typeof document === "undefined") return false;
   return document.head

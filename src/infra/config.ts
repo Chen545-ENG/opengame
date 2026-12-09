@@ -72,6 +72,10 @@ const rawConfigSchema = z.object({
   // Optional comma/whitespace-separated extra HTTPS origins appended to Studio CSP `frame-src`.
   STUDIO_CSP_EXTRA_FRAME_ORIGINS: optionalNonEmptyString,
   STUDIO_CSP_ENFORCE: booleanEnv.optional(),
+  AMR_EMBEDDED_AUTH_ENABLED: booleanEnv.default(false),
+  AMR_EMBEDDED_AUTH_ORIGIN: optionalUrl,
+  AMR_EMBEDDED_AUTH_CLIENT_ID: optionalNonEmptyString,
+  AMR_EMBEDDED_AUTH_CLIENT_SECRET: optionalNonEmptyString.pipe(z.string().min(32).optional()),
   PRISM_CONTENT_ENV: z.preprocess(value => value === '' ? undefined : value, z.enum(['dev', 'prod']).optional()),
   PRISM_PUBLIC_ORIGIN: optionalUrl,
   CATALOG_FILMSTRIP_AUTO_BAKE: booleanEnv.default(true),
@@ -278,6 +282,13 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   if (config.STUDIO_CSP_ENFORCE && !hasIsolatedStudioContentOrigins(config)) {
     throw new Error('INVALID_CONFIG: STUDIO_CSP_ENFORCE requires HTTPS app, preview and publication origins on separate app/content hostnames.');
   }
+  if (config.AMR_EMBEDDED_AUTH_ENABLED && (
+    !config.STUDIO_CSP_ENFORCE || !hasIsolatedStudioContentOrigins(config) ||
+    !normalizeStrictHttpsCspOrigin(config.AMR_EMBEDDED_AUTH_ORIGIN) ||
+    !config.AMR_EMBEDDED_AUTH_CLIENT_ID || !config.AMR_EMBEDDED_AUTH_CLIENT_SECRET ||
+    config.AUTH_MODE !== 'oidc' || !config.OPENGAME_INTERNAL_API_TOKEN ||
+    !(config.OPENDESIGN_INTERNAL_API_TOKEN || config.OPENDESIGN_S2S_API_KEY) || config.TRUST_PROXY_HOPS <= 0
+  )) throw new Error('INVALID_CONFIG: AMR_EMBEDDED_AUTH_ENABLED requires approved HTTPS isolation, enforcing CSP, enrolled AMR and Pilot service credentials, and trusted ingress.');
   const isProductionCloud =
     config.APP_DEPLOYMENT_MODE === 'cloud' &&
     (
