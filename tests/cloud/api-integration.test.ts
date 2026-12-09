@@ -744,8 +744,9 @@ class InMemoryEventBus implements ApiEventBusPort {
   }
 }
 
-function createFakeQueues(): { queues: ApiQueuesPort; enqueued: Array<{ queue: string; payload: unknown }> } {
+function createFakeQueues(storage?: StoragePort): { queues: ApiQueuesPort; enqueued: Array<{ queue: string; payload: unknown }> } {
   const enqueued: Array<{ queue: string; payload: unknown }> = [];
+  const reads = new Map<string, Record<string, unknown>>();
   const fakeQueue = {
     async getJob() {
       return null;
@@ -753,9 +754,11 @@ function createFakeQueues(): { queues: ApiQueuesPort; enqueued: Array<{ queue: s
   };
   const queues = {
     renderExport: fakeQueue as unknown as ApiQueuesPort['renderExport'],
-    async enqueueMediaIngest(payload: unknown) {
+    async enqueueMediaIngest(payload: unknown, data?: Record<string, unknown>, options?: { jobId?: string }) {
       enqueued.push({ queue: 'media-ingest', payload });
-      return { id: randomUUID() } as never;
+      const id = options?.jobId ?? randomUUID();
+      if (payload === 'extract_asset_read' && data) reads.set(id, data);
+      return { id } as never;
     },
     async enqueueMediaGenerate(_name: string, payload: unknown) {
       enqueued.push({ queue: 'media-generate', payload });
@@ -765,6 +768,18 @@ function createFakeQueues(): { queues: ApiQueuesPort; enqueued: Array<{ queue: s
       enqueued.push({ queue: 'render-export', payload });
       return { id: randomUUID() } as never;
     },
+    // Stands in for worker-media: stores one preview per queued asset read and returns its key.
+    async waitForMediaIngestJob(job: { id: string }) {
+      const read = reads.get(job.id);
+      if (!read || !storage) return { previews: [] };
+      const audio = read.start !== undefined;
+      const mimeType = audio ? 'audio/wav' : 'image/png';
+      const key = `workspaces/${read.workspaceId}/derived/fake/read-${job.id}.${audio ? 'wav' : 'png'}`;
+      const bytes = Buffer.from(`preview-of-${read.versionId}`);
+      await storage.putObject(key, bytes, mimeType);
+      return { previews: [{ key, mimeType, bytes: bytes.byteLength, ...(audio ? { start: read.start, duration: read.duration } : { width: 1, height: 1 }) }] };
+    },
+    async removeFinishedMediaIngestJob() {},
   } as unknown as ApiQueuesPort;
   return { queues, enqueued };
 }
@@ -798,7 +813,7 @@ function createApiFixture(overrides: {
   const db = drizzle({ client: pgClient as never, schema }) as unknown as Database;
   const storage = new InMemoryStorage();
   const eventBus = new InMemoryEventBus();
-  const { queues, enqueued } = createFakeQueues();
+  const { queues, enqueued } = createFakeQueues(storage);
   const authStore = new InMemoryAuthStore();
   const authCache = new InMemoryAuthCache();
   const gateway = new MockModelGateway();
@@ -2706,9 +2721,15 @@ describe('Cloud API Entrypoint — Auth Isolation & First-Access Welcome Bootstr
       const [asset] = savedJob.libraryAssets;
       const saved = await invoke('openmotion_assets_use', 'get', { assetId: asset.assetId });
       assert.ok(!saved.isError);
-      const file = (await invoke('openmotion_assets_use', 'read', {
+      const read = await invoke('openmotion_assets_use', 'read', {
         assetId: asset.assetId, versionId: asset.versionId,
-      })).structuredContent;
+      });
+      assert.ok(!read.isError, JSON.stringify(read));
+      // The pinned version's preview reaches the Agent as native media content, not as a download link alone.
+      const media = read.content.filter((item: { type: string }) => item.type === (modality === 'audio' ? 'audio' : 'image'));
+      assert.equal(media.length, 1, modality);
+      assert.equal(Buffer.from(media[0].data, 'base64').toString(), `preview-of-${asset.versionId}`);
+      const file = read.structuredContent;
       const download = await app.request(file.url, { headers: { Authorization: headers.Authorization } });
       assert.equal(download.status, 200);
       assert.equal(createHash('sha256').update(Buffer.from(await download.arrayBuffer())).digest('hex'), file.sha256);

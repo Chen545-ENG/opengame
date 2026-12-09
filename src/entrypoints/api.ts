@@ -279,6 +279,7 @@ import { cloudDataRoot, getConfig, isCloudBridgeEnabled, type AppConfig } from '
 import { createLogger, type Logger } from '../infra/logger.ts';
 import { WindowedRateLimiter, resolveTrustedClientIp } from '../infra/request-rate-limit.ts';
 import { QueueService } from '../infra/queues.ts';
+import { readAssetPreviews, type AssetReadPreviewDeps } from '../services/asset-read-previews.ts';
 import {
   METRICS_CONTENT_TYPE,
   beginHttpInFlight,
@@ -553,7 +554,7 @@ const STATIC_MIME_TYPES: Readonly<Record<string, string>> = {
 const ACTIVE_JOB_STATES = ['queued', 'running', 'cancelling'] as const;
 
 export type ApiQueuesPort = StudioQueuesPort &
-  Pick<QueueService, 'enqueueMediaIngest' | 'enqueueMediaGenerate' | 'enqueueRenderExport' | 'renderExport'>;
+  Pick<QueueService, 'enqueueMediaIngest' | 'enqueueMediaGenerate' | 'enqueueRenderExport' | 'renderExport' | 'waitForMediaIngestJob' | 'removeFinishedMediaIngestJob'>;
 
 export type ApiEventBusPort = StudioEventBusPort &
   McpEventBusPort & {
@@ -2163,6 +2164,7 @@ function buildProjectPreviewHandoff(
 export function createMcpDomainPorts(deps: {
   db: Database;
   storage: StoragePort;
+  queues: AssetReadPreviewDeps['queues'];
   config: AppConfig;
   runtimeRoot: string;
   authStore: AuthStore;
@@ -2946,16 +2948,19 @@ export function createMcpDomainPorts(deps: {
           const assetId = String(args.assetId ?? '');
           const versionId = String(args.versionId ?? '');
           const metadata = await deps.assets.getAssetVersionMetadata(auth, { assetId, versionId }, { allowTrash: true });
-          // The file is read through the api, which checks access on every request; no presigned URL is issued.
+          const { asset, version } = await deps.assets.getAsset(auth, assetId, versionId);
+          const read = await readAssetPreviews(
+            { queues: deps.queues, storage: deps.storage }, auth.workspaceId, asset, version!, args,
+          );
+          // The original file stays readable through the api, which checks access on every request.
           return {
-            assetId,
-            versionId,
+            ...read,
             mimeType: metadata.mimeType,
             bytes: metadata.sizeBytes,
             sha256: metadata.sha256,
             url: assetMediaUrl(metadata.assetId, metadata.versionId),
             metadata: metadata.metadata,
-          };
+          } as unknown as Record<string, unknown>;
         }
 
         throw new CloudError('INVALID_ARGUMENT', `Unsupported asset action '${action}'`, {
@@ -3512,7 +3517,7 @@ export function createApiApp(deps: CreateApiAppDeps): {
   const mcpDispatcher = new McpToolDispatcher(
     config,
     { ...createMcpDomainPorts({
-      db, storage,
+      db, storage, queues,
       config,
       runtimeRoot,
       authStore,
