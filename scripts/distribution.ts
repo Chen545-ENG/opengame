@@ -846,6 +846,8 @@ export async function distributionFiles(profile: string, include: (file: string)
         if (/^studio\/build\/editor-assets\/(?:kokoro-(?:af|am)_[a-z]+|byteplus-[a-z0-9_]+)-[\w-]+\.m4a$/.test(file)) files.push(file);
         // The local MCP handbook plays these two bundled editing demonstrations offline.
         if (/^studio\/build\/editor-assets\/(?:studio-editing|template-brief)-[\w-]+\.mp4$/.test(file)) files.push(file);
+        // Video Studio hero banner and three-step guide loop these three bundled VFX showcase clips offline.
+        if (/^studio\/build\/editor-assets\/video-vfx-(?:bullet|liquid|fpv)-[\w-]+\.mp4$/.test(file)) files.push(file);
         if (/^studio\/(?:build|public)\//.test(file) && /\.(?:gif|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|flac|aac)$/i.test(file) && !files.includes(file)) {
           throw new Error(`Unregistered Studio media: ${file}. Host optional previews and load them on demand. Add required offline media to scripts/distribution.ts with its runtime purpose.`);
         }
