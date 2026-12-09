@@ -318,7 +318,10 @@ export const invalidFields = [
   // Game tool input fields (kept in sync with shared/game-tools.ts via unit test)
   'multiplayer', 'genre', 'style', 'setting', 'orientation', 'playableAd', 'subAction', 'shelfRevision',
   'deletePaths', 'deletePaths[]', 'replaceAll',
-  'description', 'controls', 'cover', 'i18n', 'room', 'delayMs', 'waitForReadyMs',
+  'description', 'controls', 'cover', 'gameplayScreenshots', 'gameplayScreenshots[]', 'i18n', 'room', 'delayMs', 'waitForReadyMs',
+  'selfTestReport', 'selfTestReport.outcome', 'selfTestReport.checks', 'selfTestReport.checks[]',
+  'selfTestReport.checks[].name', 'selfTestReport.checks[].pass', 'selfTestReport.checks[].detail',
+  'selfTestReport.screenshotPaths', 'selfTestReport.screenshotPaths[]', 'selfTestReport.screenshotPath', 'selfTestReport.reason',
   'ads', 'ads.placements', 'ads.placements[]', 'ads.placements[].id', 'ads.placements[].kind',
   'ads.placements[].label', 'ads.placements[].minIntervalSec',
   'actions', 'actions[]', 'actions[].type', 'actions[].key', 'actions[].event', 'actions[].x', 'actions[].y',

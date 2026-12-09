@@ -677,7 +677,11 @@ test('cloud routes play the selected publication, copy it to Shelf once and play
     const other = await caller('other');
     const opened = await owner({ subAction: 'get' }, 200);
     assert.equal(opened.shelfProjectId, projectId);
-    const save = { subAction: 'save', shelfRevision: opened.shelfRevision, customization: { params: { tempo: 4 } } };
+    // The current settings come back ready to edit and save.
+    assert.equal(opened.customization.skinId, opened.remixState.skinId);
+    assert.deepEqual(opened.customization.params, opened.remixState.params);
+    assert.equal(opened.customization.agentHero, opened.remixState.agentHero);
+    const save = { subAction: 'save', shelfRevision: opened.shelfRevision, customization: { ...opened.customization, params: { tempo: 4 } } };
     assert.equal((await reader({ subAction: 'get' }, 200)).shelfRevision, save.shelfRevision);
     await reader(save, 403);
     await other({ subAction: 'get' }, 404);

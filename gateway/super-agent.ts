@@ -180,7 +180,7 @@ import { clientDirectory } from './client-directory.ts';
 import { dataDirKey } from '../shared/cloud-data-dir.ts';
 import type { PilotAccess, PilotGrantLease } from './cloud/pilot/authorization.ts';
 import type { AmrPilotGrant } from '../src/auth/amr-pilot-auth.ts';
-import { pilotClient } from './cloud/pilot/client.ts';
+import { createPilotClient, pilotClient } from './cloud/pilot/client.ts';
 import { CloudTurnError, cloudModelAcceptsImages, listGrantedCloudModels, resolveCloudTurnModel, splitModelValue } from './cloud/pilot/models.ts';
 import { conversationDigest } from './conversation-digest.ts';
 import { SUPER_AGENT_API } from '../shared/super-agent.ts';
@@ -212,6 +212,7 @@ import {
 } from './cloud/pilot/run.ts';
 import { publishTurnAttachment } from './cloud/pilot/input.ts';
 import { checkPilotDelivery, PILOT_DELIVERY_NOTICES } from './cloud/pilot/delivery.ts';
+import { chatProjectStoreFor } from './chat-project-bindings.ts';
 import { gameShelf } from './cloud/shelf/client.ts';
 import { libraryAccessFor } from './cloud/shelf/library-index.ts';
 import { diskAttachmentStore, type AttachmentLocation, type AttachmentStore } from './super-agent-attachments.ts';
@@ -223,10 +224,13 @@ import {
   configuredPilotSkills,
   createPilotSessions,
   isEvalSkillOverrideAllowed,
+  mountSessionProject,
   pilotMcpUrl,
   VALID_PILOT_SKILLS_VERSION,
+  type PilotProjectMount,
   type PilotSessions,
 } from './cloud/pilot/sessions.ts';
+import type { ChatProjectRecord } from '../src/contracts/agent-chat-projects.ts';
 import { AgentConnectionClosedError, AssetAgentRpc, codexAppServerArgs } from './asset-chat.ts';
 import { AssetLibrary, assetHash } from './asset-library.ts';
 import { pilotTurnStoreFor } from './super-agent-turns.ts';
@@ -6465,10 +6469,12 @@ export class SuperAgentConversations {
   /** Ends a Pilot turn on what Pilot said about its input. */
   private async endPilotTurn(active: ActiveSuperAgentChat, outcome: PilotTurnOutcome) {
     if (outcome.state === 'stopped' || active.stopped) return;
-    if (outcome.state === 'idle' && outcome.game) {
+    if (outcome.state === 'idle') {
       const selection = publishTurnAttachment(active);
       if (selection?.publishTarget !== 'taptap' && selection?.publishAction !== 'guide') {
-        await this.deliverPilotGame(active, outcome.game.gameId, selection);
+        for (const target of await this.pilotDeliveryTargets(active, outcome)) {
+          await this.deliverPilotGame(active, target.gameId, selection, target.revision);
+        }
       }
     }
     if (active.stopped) return;
@@ -6739,13 +6745,44 @@ export class SuperAgentConversations {
   }
 
   /**
+   * The games a completed Pilot turn may have changed: the game it worked on, and every other game the conversation
+   * edits whose Shelf project Pilot reported a revision for (OPEND-6489). Each comes with the revision Pilot
+   * committed, when it reported one.
+   */
+  private async pilotDeliveryTargets(
+    active: ActiveSuperAgentChat,
+    outcome: Extract<PilotTurnOutcome, { state: 'idle' }>,
+  ): Promise<Array<{ gameId: string; revision?: string }>> {
+    const { game, revisions } = outcome;
+    const targets: Array<{ gameId: string; revision?: string }> = [];
+    const add = (gameId: string, shelfProjectId?: string) => {
+      if (targets.some(target => target.gameId === gameId)) return;
+      const revision = shelfProjectId ? revisions?.[shelfProjectId] : undefined;
+      targets.push({ gameId, ...(revision ? { revision } : {}) });
+    };
+    if (game) add(game.gameId, game.shelfProjectId);
+    if (!revisions) return targets;
+    const projects = await chatProjectStoreFor(this.store.directory).list(active.chat.id).catch(error => {
+      console.warn('[super-agent] Could not read the conversation projects for delivery', { chatId: active.chat.id, error: (error as Error)?.message });
+      return [];
+    });
+    for (const project of projects) {
+      if (project.studio === 'game' && project.access === 'rw' && project.shelfProjectId && revisions[project.shelfProjectId]) {
+        add(project.projectId, project.shelfProjectId);
+      }
+    }
+    return targets;
+  }
+
+  /**
    * After a completed Pilot turn, compares the game's Shelf files with the last delivery (OPEND-6092). A
    * playable change marks the game as written this turn, so ending the turn sets it ready and shows the
    * delivery card through the same path local Agents use.
    */
-  private async deliverPilotGame(active: ActiveSuperAgentChat, gameId: string, selection?: SuperAgentResourceAttachment) {
+  private async deliverPilotGame(active: ActiveSuperAgentChat, gameId: string, selection?: SuperAgentResourceAttachment, revision?: string) {
     const result = await checkPilotDelivery({
       gameId,
+      ...(revision ? { revision } : {}),
       onDelivered: revision => {
         if (selection?.id === gameId && selection.publishAction === 'fix' && isHostedPackageTarget(selection.publishTarget)) {
           active.chat.remote = { ...active.chat.remote, packageRepair: {
@@ -10960,6 +10997,28 @@ export class SuperAgentConversations {
     };
     await writeFile(filePath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
     return { id, createdAt, filePath };
+  }
+
+  /**
+   * Mounts a project into the conversation's running Pilot session while turn `turnId` runs (OPEND-6489). Any
+   * process can do it: the session ID is kept in the conversation and the turn's Pilot grant in the turn store, so
+   * the call is made with the grant of the turn that asked for it.
+   */
+  async mountPilotProject(
+    chatId: string,
+    turnId: string,
+    project: Pick<ChatProjectRecord, 'projectId' | 'shelfProjectId' | 'access'>,
+    signal?: AbortSignal,
+  ): Promise<PilotProjectMount> {
+    const chat = await this.get(chatId);
+    const input = chat.remote?.activeInput;
+    const stored = await this.turns.readGrant(chatId);
+    if (!input || input.stopRequested || input.requestId !== turnId || !chat.threadId || stored?.requestId !== turnId) {
+      throw Object.assign(new Error('The turn that asked for this project is no longer running.'), { status: 409, code: 'pilot_turn_ended' });
+    }
+    const client = createPilotClient(process.env, { getTicket: async () => stored.grant.token });
+    if (!client) throw Object.assign(new Error('The cloud Agent is not configured.'), { status: 503, code: 'pilot_unavailable' });
+    return mountSessionProject(client, chat.threadId, project, signal);
   }
 
   async stopPilotSession(sessionKey: string): Promise<void> {

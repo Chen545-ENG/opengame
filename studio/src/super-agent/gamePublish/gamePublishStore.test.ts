@@ -674,6 +674,30 @@ describe('gamePublishStore', () => {
     }
   });
 
+  it('in the cloud, upgrading to an original only asks the Agent, which duplicates the attached game itself', async () => {
+    setCachedCloudDisklessMode(true);
+    try {
+      const posts: string[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'POST') posts.push(String(path));
+        return new Response('{}', { status: 404 });
+      }));
+      gamePublishActions.open(input);
+      await gamePublishActions.requestComplianceUpgrade(input.artifactId, 'template-risk', { reasons: ['cocos-runtime-dir'] });
+      expect(posts.filter(path => /\/remix$/.test(path))).toEqual([]);
+      const payload = handoff.mock.calls.at(-1)?.[0];
+      expect(payload).toMatchObject({
+        mode: 'game', autoSend: true,
+        attachments: [{ kind: 'game-project', id: input.gameId, title: input.gameTitle }],
+        prompt: expect.stringContaining('cocos-runtime-dir'),
+      });
+      expect(payload.hiddenInstructions).toBeUndefined();
+      expect(payload.newChat).toBe(!input.chatId);
+    } finally {
+      setCachedCloudDisklessMode(null);
+    }
+  });
+
   it('carries the selected build to hosted SDK and guide turns and rebuilds the exact repaired revision', async () => {
     setCachedCloudDisklessMode(true);
     try {

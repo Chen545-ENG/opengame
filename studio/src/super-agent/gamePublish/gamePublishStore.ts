@@ -99,7 +99,6 @@ export function wechatPortComplete(status: WechatPublishStatus | undefined, size
 }
 
 export interface GamePublishSession {
-  remakeRequestId?: string;
   artifactId: string;
   coverPath?: string;
   chatId: string | null;
@@ -507,7 +506,7 @@ export const gamePublishActions = {
       const newPackageRevision = existing.revision !== revision;
       if (newPackageRevision) platformRuns.set(input.artifactId, (platformRuns.get(input.artifactId) ?? 0) + 1);
       update(input.artifactId, {
-        ...input, ...(newPackageRevision || existing.gameId !== input.gameId ? { remakeRequestId: undefined } : {}), chatId: input.chatId ?? existing.chatId, artifact: input.artifact ?? existing.artifact, open: true, revision, link: input.link ?? existing.link,
+        ...input, chatId: input.chatId ?? existing.chatId, artifact: input.artifact ?? existing.artifact, open: true, revision, link: input.link ?? existing.link,
         view: existing.platformId === 'wechat' && view !== 'list' ? 'step' : view,
         ...(newPackageRevision ? { package: undefined, status: WAITING } : {}),
       });
@@ -1182,17 +1181,17 @@ export const gamePublishActions = {
     const isTemplateRisk = mode === 'template-risk';
     const chinaStore = Boolean(options.chinaStore);
     const reasonText = options.reasons?.length ? ` Detected audit reasons: ${options.reasons.join(', ')}.` : '';
+    // The cloud Agent duplicates the attached game itself and rebuilds the copy; the original stays unchanged.
     if (getCachedCloudDisklessMode() && isTemplateRisk) {
-      const requestId = session.remakeRequestId ?? crypto.randomUUID();
-      if (!session.remakeRequestId) update(artifactId, { remakeRequestId: requestId });
-      const { gameApi } = await import('../../motion/game/gameCatalog');
-      const { toGameArtifact } = await import('../../motion/game/gameSuperAgent');
-      const game = (await gameApi.remix(session.gameId, { cleanScaffold: true, requestId })).game;
-      if (sessions.get(artifactId)?.remakeRequestId !== requestId) return;
       queueSuperAgentHandoff({
         prompt: say('Upgrade “{title}” to a store-ready original remake', { title: session.gameTitle }) + reasonText,
-        initialArtifact: toGameArtifact(game, game.title), mode: 'game', newChat: true, autoSend: true,
-        attachments: [{ kind: 'game-project', id: game.id, title: game.title }],
+        mode: 'game',
+        newChat: !session.chatId,
+        autoSend: true,
+        attachments: [{ kind: 'game-project', id: session.gameId, title: session.gameTitle }],
+        ...(session.chatId
+          ? { existingChatId: session.chatId, openExistingChat: true }
+          : { ...(session.artifact ? { initialArtifact: { ...session.artifact, id: session.artifactId } } : {}), title: session.gameTitle }),
       });
       return;
     }

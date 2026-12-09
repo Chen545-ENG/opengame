@@ -10,12 +10,16 @@
  *   result was lost is retried with the same ID on the next turn and returns the same session.
  * - A new session is started only when the conversation has none (first turn, or compaction cleared it),
  *   when the game or its Shelf project changes, when the instructions or Skills version changes (OPEND-6188),
- *   or when Pilot no longer has a usable session.
+ *   when a mounted project must be mounted with other access because the person's write access changed
+ *   (OPEND-6489), or when Pilot no longer has a usable session.
  *   Shelf-backed sessions must attest their project before each turn. Timeouts and unavailability
  *   preserve the current session because a new session loses the conversation's context.
  * - A new session's first input carries a local summary of the earlier conversation (`sessionSummary`).
- * - A session gets OpenGame's game Skills package from Prism and OpenGame's cloud MCP endpoint, where the Agent
- *   calls the game tools with the per-turn token `run.ts` sends (OPEND-6188).
+ * - A session gets OpenDesign's generalized System Prompt + 8-Skill package from Prism (`skills: { resourceId, version }`)
+ *   and OpenGame's cloud MCP endpoint, where the Agent calls the `opendesign_*` tools with the per-turn token `run.ts`
+ *   sends (OPEND-6188). `createSession` passes `buildPilotInstructions()` as a safe fallback for unpinned environments,
+ *   older skill-only Prism versions, and zero-downtime rolling deploys; Pilot overrides it whenever the pinned Prism
+ *   version carries `instructions.content`.
  *
  * Sending the turn's input belongs to OPEND-5966, which calls these functions. Functions throw
  * `PilotSessionError` with a `code` the caller maps to a message.
@@ -24,9 +28,12 @@ import { randomUUID } from 'node:crypto';
 import type { PilotClient, SessionConfig, SessionSkillsConfig } from '@powerformer-internal/pilot-sdk';
 import { MCP_HTTP_PATH } from '../../../shared/mcp-http.ts';
 import { runtimeEnv, type RuntimeEnv } from '../../../shared/runtime-env.ts';
-import type { SuperAgentChat, SuperAgentPilotSession } from '../../../shared/super-agent.ts';
+import type { SuperAgentChat, SuperAgentPilotMount, SuperAgentPilotSession } from '../../../shared/super-agent.ts';
 import { conversationDigest } from '../../conversation-digest.ts';
 import { observePilotRequest } from '../../../src/observability/metrics.ts';
+import { projectMountPath, type ProjectAccess } from '../../../shared/agent-projects.ts';
+import type { ChatProjectRecord, ChatProjectStore } from '../../../src/contracts/agent-chat-projects.ts';
+import { chatProjectStoreFor, pilotWriteAccessFor } from '../../chat-project-bindings.ts';
 import { pilotClient } from './client.ts';
 import { attachedGameId } from './attachments.ts';
 import { buildPilotInstructions, PILOT_INSTRUCTIONS_VERSION } from './instructions.ts';
@@ -48,7 +55,7 @@ export interface PilotTurn {
 
 export type PilotSessionGame = { gameId: string; shelfProjectId?: string };
 
-/** OpenGame's game Skills package in Prism, pinned to one version per environment. */
+/** OpenDesign's generalized System Prompt + Skills package in Prism, pinned to one version per environment. */
 export type PilotSkills = SessionSkillsConfig;
 
 /** The Prism resource of OpenGame's Skills package, unless `APP_PILOT_SKILLS_RESOURCE_ID` names another. */
@@ -106,8 +113,10 @@ export type PilotSession = {
   sessionId: string;
   /** True when the session was just created, so it has none of the earlier conversation. */
   fresh: boolean;
-  /** The conversation's game; absent when the conversation has none. */
+  /** The game the conversation currently works on; absent when the conversation has none. */
   game?: PilotSessionGame;
+  /** The conversation's projects, in the order they were recorded; those kept in Shelf are mounted (OPEND-6489). */
+  projects: ChatProjectRecord[];
 };
 
 /** The Pilot SDK client calls used for a cloud turn. */
@@ -149,17 +158,27 @@ export type PilotSessionsDeps = {
   persist(turn: PilotTurn): Promise<unknown>;
   /** The Pilot client, or null when Pilot is not configured. Defaults to the process-wide client. */
   client?: () => PilotSessionsClient | null;
+  /** The conversation project table; the one bound to `workspaceDir` by default (OPEND-6489). */
+  projects?: ChatProjectStore;
   /** Finds one of the workspace's own games; throws when it does not exist. Defaults to the game store. */
   locateGame?: (gameId: string) => Promise<PilotSessionGame>;
-  /** OpenGame's Skills package for new sessions; a different version starts a new session. */
+  /**
+   * Whether the person may still change projects (an editor or above). When they may not, every project is mounted
+   * read-only, so the Agent cannot change a game through its sandbox files. Defaults to the check bound to
+   * `workspaceDir`; without one, projects are mounted as the project table records them.
+   */
+  canWrite?: () => Promise<boolean>;
+  /** OpenDesign's Prism Skills package (L1+L2+L3) for new sessions; changing the version starts a new session. */
   skills?: PilotSkills;
+  /** Runtime environment used to evaluate feature flags such as `pilotAllowEvalSkillOverride`; defaults to `runtimeEnv`. */
+  env?: RuntimeEnv;
   /** OpenGame's cloud MCP endpoint for new sessions. */
   mcpUrl?: string;
   log?: (message: string, detail: Record<string, unknown>) => void;
   deadlineMs?: number;
 };
 
-type SessionReason = 'first' | 'retry' | 'restarted' | 'game-changed' | 'upgraded' | 'missing';
+type SessionReason = 'first' | 'retry' | 'restarted' | 'upgraded' | 'missing';
 
 function errorCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown } | null)?.code;
@@ -179,8 +198,24 @@ async function storeGame(workspaceDir: string, gameId: string): Promise<PilotSes
   return { gameId: located.resolvedId, ...(project ? { shelfProjectId: project.projectId } : {}) };
 }
 
-function sameGame(record: SuperAgentPilotSession, game?: PilotSessionGame): boolean {
-  return record.gameId === game?.gameId && record.shelfProjectId === game?.shelfProjectId;
+function mountOf(project: ChatProjectRecord): SuperAgentPilotMount | undefined {
+  return project.shelfProjectId ? { projectId: project.projectId, shelfProjectId: project.shelfProjectId, access: project.access } : undefined;
+}
+
+function sameMount(a: SuperAgentPilotMount, b: SuperAgentPilotMount): boolean {
+  return a.projectId === b.projectId && a.shelfProjectId === b.shelfProjectId && a.access === b.access;
+}
+
+/** Whether a project the session mounted must now be mounted differently, which a running session cannot change. */
+function remountNeeded(current: readonly SuperAgentPilotMount[], projects: readonly ChatProjectRecord[]): boolean {
+  return projects.some(project => {
+    const mount = mountOf(project);
+    return mount !== undefined && current.some(item => item.projectId === mount.projectId && !sameMount(item, mount));
+  });
+}
+
+function sameMounts(a: readonly SuperAgentPilotMount[] | undefined, b: readonly SuperAgentPilotMount[]): boolean {
+  return a?.length === b.length && a.every(mount => b.some(other => sameMount(mount, other)));
 }
 
 /** Whether the session was created with the current instructions and Skills package. */
@@ -188,26 +223,97 @@ function currentSetup(record: SuperAgentPilotSession, skills: PilotSkills | unde
   return record.instructionsVersion === PILOT_INSTRUCTIONS_VERSION && record.skillsVersion === skills?.version;
 }
 
-async function verifyProject(client: PilotSessionsClient, sessionId: string, shelfProjectId: string, signal: AbortSignal) {
-  const status = await observePilotRequest('get_session', () => client.getSession(sessionId, signal));
-  if (status.sessionId !== sessionId || status.project?.shelfProjectId !== shelfProjectId) {
-    throw new PilotSessionError('project_binding_unverified', 'The cloud Agent could not confirm the Shelf project for this game.');
-  }
+/** The mounts Pilot reports for a session in `pilot-sdk` 0.6 (`GET /v1/sessions/{id}`, OPEND-6526). */
+type PilotSessionMounts = { sessionId: string; mounts?: PilotProjectMount[] };
+
+/** Checks that Pilot mounted each project where the contract says. */
+/** Whether Pilot reports `mount` where the contract puts it. */
+function reportsMount(reported: readonly PilotProjectMount[], mount: SuperAgentPilotMount): boolean {
+  const path = projectMountPath(mount.projectId, mount.access);
+  return reported.some(item => item.name === mount.projectId && item.shelfProjectId === mount.shelfProjectId
+    && item.path === path && item.writable === (mount.access === 'rw'));
 }
 
-/** Pass the game's Shelf project so the Pilot sandbox mounts it. */
+/**
+ * Checks that Pilot mounted each expected project where the contract says, and returns every mount Pilot reports.
+ * Pilot is asked only when a project is expected or `always` is set.
+ */
+async function verifyMounts(
+  client: PilotSessionsClient,
+  sessionId: string,
+  expected: readonly SuperAgentPilotMount[],
+  signal: AbortSignal,
+  always = false,
+): Promise<PilotProjectMount[]> {
+  if (!expected.length && !always) return [];
+  const status = await observePilotRequest('get_session', () => client.getSession(sessionId, signal)) as unknown as PilotSessionMounts;
+  const mounted = status.sessionId === sessionId ? status.mounts ?? [] : [];
+  if (!expected.every(mount => reportsMount(mounted, mount))) {
+    throw new PilotSessionError('project_binding_unverified', 'The cloud Agent could not confirm the projects mounted for this conversation.');
+  }
+  return mounted;
+}
+
+/** What OpenGame asks Pilot to mount: the directory is named after the project, never its Shelf ID (OPEND-6489). */
+export type PilotProjectMountInput = { shelfProjectId: string; name: string; access: ProjectAccess };
+
+/** A project mount as Pilot reports it; written into the turn context as it is (OPEND-6526). */
+export type PilotProjectMount = { name: string; shelfProjectId: string; path: string; writable: boolean };
+
+/**
+ * The mid-session mount call agreed with Pilot for `pilot-sdk` 0.6 (`POST /v1/sessions/{id}/mounts`, OPEND-6526).
+ * `pilot-sdk` 0.5 has no such call.
+ */
+export type PilotMountClient = {
+  mountProject(sessionId: string, input: PilotProjectMountInput, signal?: AbortSignal): Promise<PilotProjectMount>;
+};
+
+/**
+ * Mounts one of the conversation's projects into its running Pilot session and checks Pilot mounted it where the
+ * contract says: `/workspace/projects/<id>/` writable or `/workspace/refs/<id>/` read-only.
+ */
+export async function mountSessionProject(
+  client: object,
+  sessionId: string,
+  project: Pick<ChatProjectRecord, 'projectId' | 'shelfProjectId' | 'access'>,
+  signal?: AbortSignal,
+): Promise<PilotProjectMount> {
+  if (!project.shelfProjectId) {
+    throw new PilotSessionError('project_binding_unverified', 'This project is not kept in Shelf, so it cannot be mounted.');
+  }
+  const mounter = client as Partial<PilotMountClient>;
+  if (typeof mounter.mountProject !== 'function') {
+    throw new PilotSessionError('pilot_unavailable', 'The cloud Agent cannot mount a project into a running session yet.');
+  }
+  const input: PilotProjectMountInput = { shelfProjectId: project.shelfProjectId, name: project.projectId, access: project.access };
+  const mount = await observePilotRequest('mount_project', () => mounter.mountProject!(sessionId, input, signal));
+  if (
+    mount?.name !== input.name || mount.shelfProjectId !== input.shelfProjectId
+    || mount.path !== projectMountPath(input.name, input.access) || mount.writable !== (input.access === 'rw')
+  ) {
+    throw new PilotSessionError('project_binding_unverified', 'The cloud Agent could not confirm where the project was mounted.');
+  }
+  return mount;
+}
+
+/** A new session's settings in `pilot-sdk` 0.6: every project to mount, each under its own ID (OPEND-6526). */
+type SessionConfigWithProjects = SessionConfig & { projects?: PilotProjectMountInput[] };
+
+/** Pass every mountable project of the conversation so the Pilot sandbox mounts them. */
 function sessionConfig(
   model: { provider: string; id: string },
   instructions: string,
-  game: PilotSessionGame | undefined,
+  mounts: readonly SuperAgentPilotMount[],
   skills: PilotSkills | undefined,
   mcpUrl: string | undefined,
-): SessionConfig {
+): SessionConfigWithProjects {
   return {
     modelProvider: model.provider,
     modelId: model.id,
     instructions,
-    ...(game?.shelfProjectId ? { project: { shelfProjectId: game.shelfProjectId } } : {}),
+    ...(mounts.length
+      ? { projects: mounts.map(mount => ({ shelfProjectId: mount.shelfProjectId, name: mount.projectId, access: mount.access })) }
+      : {}),
     ...(skills ? { skills: { resourceId: skills.resourceId, version: skills.version } } : {}),
     ...(mcpUrl ? { mcp: { url: mcpUrl } } : {}),
   };
@@ -223,6 +329,9 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
   const locateGame = deps.locateGame ?? (gameId => storeGame(deps.workspaceDir, gameId));
   const log = deps.log ?? ((message, detail) => console.info(`[pilot-sessions] ${message}`, detail));
   const deadlineMs = deps.deadlineMs ?? PILOT_SESSION_DEADLINE_MS;
+  const projectStore = deps.projects ?? chatProjectStoreFor(deps.workspaceDir);
+  const canWrite = deps.canWrite ?? pilotWriteAccessFor(deps.workspaceDir);
+  const env = deps.env ?? runtimeEnv;
 
   function requireClient(): PilotSessionsClient {
     const client = getClient();
@@ -265,27 +374,62 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
     return produced?.projectId ? findGame(produced.projectId, false) : undefined;
   }
 
+  async function mayWrite(): Promise<boolean> {
+    if (!canWrite) return true;
+    try {
+      return await canWrite();
+    } catch (error) {
+      throw new PilotSessionError('pilot_unavailable', 'Could not check access to this workspace.', { cause: error });
+    }
+  }
+
+  /**
+   * The conversation's projects, after recording the turn's game as one the conversation edits. For a person who
+   * can no longer write (a viewer, OPEND-6489) every project is mounted read-only; the table keeps its access.
+   */
+  async function conversationProjects(turn: PilotTurn, game: PilotSessionGame | undefined): Promise<ChatProjectRecord[]> {
+    if (game) {
+      await projectStore.add(turn.chat.id, {
+        studio: 'game',
+        projectId: game.gameId,
+        ...(game.shelfProjectId ? { shelfProjectId: game.shelfProjectId } : {}),
+        access: 'rw',
+      });
+    }
+    const projects = await projectStore.list(turn.chat.id);
+    return (await mayWrite()) ? projects : projects.map(project => ({ ...project, access: 'ro' as const }));
+  }
+
+  function turnDeadline(turn: PilotTurn): AbortSignal {
+    const timeout = AbortSignal.timeout(deadlineMs);
+    const signal = turn.abortController?.signal;
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+
   async function create(
     turn: PilotTurn,
     game: PilotSessionGame | undefined,
+    projects: ChatProjectRecord[],
     reason: SessionReason,
   ): Promise<PilotSession> {
     const { chat } = turn;
     const client = requireClient();
     const model = sessionModel(chat);
-    const instructions = buildPilotInstructions(game);
-    const skills = effectivePilotSkills(deps.skills, chat);
+    // Passed as fallback instructions when no Prism package is bound or an older version omits `instructions`;
+    // Pilot replaces this with `pkg.instructions.content` whenever the pinned Prism version provides it.
+    const instructions = buildPilotInstructions();
+    const mounts = projects.flatMap(project => mountOf(project) ?? []);
+    const skills = effectivePilotSkills(deps.skills, chat, env);
     const previous = chat.remote?.session;
     const resend = reason === 'retry'
       && previous?.pendingRequestId !== undefined
-      && sameGame(previous, game)
+      && sameMounts(previous.mounts, mounts)
       && previous.modelProvider === model.provider
       && previous.modelId === model.id
       && currentSetup(previous, skills);
     let seq = resend ? previous.seq : (previous?.seq ?? 0) + 1;
-    const timeout = AbortSignal.timeout(deadlineMs);
     const signal = turn.abortController?.signal;
-    const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const deadline = turnDeadline(turn);
 
     for (let attempt = 0; ; attempt += 1) {
       deadline.throwIfAborted();
@@ -298,6 +442,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         modelId: model.id,
         instructionsVersion: PILOT_INSTRUCTIONS_VERSION,
         ...(skills ? { skillsVersion: skills.version } : {}),
+        mounts,
         pendingRequestId: requestId,
       };
       // Record the request before calling Pilot, so a lost answer is retried with the same ID.
@@ -308,10 +453,10 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         deadline.throwIfAborted();
         const { sessionId } = await observePilotRequest('create_session', () =>
           client
-            .createSession(sessionConfig(model, instructions, game, skills, deps.mcpUrl), requestId)
+            .createSession(sessionConfig(model, instructions, mounts, skills, deps.mcpUrl), requestId)
             .execute(deadline),
         );
-        if (game?.shelfProjectId) await verifyProject(client, sessionId, game.shelfProjectId, deadline);
+        await verifyMounts(client, sessionId, mounts, deadline);
         delete record.pendingRequestId;
         chat.threadId = sessionId;
         await deps.persist(turn);
@@ -322,9 +467,10 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
           reason,
           model: `${model.provider}/${model.id}`,
           gameId: game?.gameId ?? null,
+          mounts: mounts.length,
           skillsVersion: skills?.version ?? null,
         });
-        return { sessionId, fresh: true, ...(game ? { game } : {}) };
+        return { sessionId, fresh: true, ...(game ? { game } : {}), projects };
       } catch (error) {
         signal?.throwIfAborted();
         const code = errorCode(error);
@@ -334,7 +480,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
           continue;
         }
         log('Pilot session not created', { chatId: chat.id, seq, reason, code: code ?? null });
-        if (code === 'unknown_model' || code === 'model_not_entitled' || code === 'project_binding_unverified' || (game?.shelfProjectId && code === 'not_found')) {
+        if (code === 'unknown_model' || code === 'model_not_entitled' || code === 'project_binding_unverified' || (mounts.length > 0 && code === 'not_found')) {
           // A deduplicated create would return the same unusable result after Pilot is upgraded or the plan changes.
           delete record.pendingRequestId;
           await deps.persist(turn);
@@ -348,7 +494,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
         }
         // Pilot could not fetch the pinned Skills package and has no cached copy; retrying later can succeed.
         if (code === 'skill_publication_unavailable') {
-          throw new PilotSessionError('skills_unavailable', 'The cloud Agent could not load the game Skills.', { cause: error });
+          throw new PilotSessionError('skills_unavailable', 'The cloud Agent could not load the Skills.', { cause: error });
         }
         if (code === 'workspace_forbidden') {
           throw new PilotSessionError('no_workspace_access', 'This account cannot use the cloud Agent in this workspace.', { cause: error });
@@ -363,7 +509,7 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
 
   async function rebuildSession(turn: PilotTurn): Promise<PilotSession> {
     const game = await turnGame(turn);
-    const session = await create(turn, game, 'missing');
+    const session = await create(turn, game, await conversationProjects(turn, game), 'missing');
     turn.chat.messages.push({
       id: randomUUID(),
       role: 'assistant',
@@ -380,35 +526,55 @@ export function createPilotSessions(deps: PilotSessionsDeps): PilotSessions {
       const client = requireClient();
       const { chat } = turn;
       const game = await turnGame(turn);
-      const skills = effectivePilotSkills(deps.skills, chat);
+      const projects = await conversationProjects(turn, game);
+      const skills = effectivePilotSkills(deps.skills, chat, env);
       const current = chat.remote?.session;
-      if (chat.threadId && current && !current.pendingRequestId && sameGame(current, game) && currentSetup(current, skills)) {
-        if (game?.shelfProjectId) {
-          const timeout = AbortSignal.timeout(deadlineMs);
-          const signal = turn.abortController?.signal;
-          try {
-            await verifyProject(client, chat.threadId, game.shelfProjectId, signal ? AbortSignal.any([signal, timeout]) : timeout);
-          } catch (error) {
-            signal?.throwIfAborted();
-            if (errorCode(error) === 'not_found') return rebuildSession(turn);
-            if (error instanceof PilotSessionError) {
-              chat.threadId = undefined;
-              await deps.persist(turn);
-              throw error;
-            }
-            throw new PilotSessionError('pilot_unavailable', 'The cloud Agent is unavailable.', { cause: error });
+      // A project mounted with other access (the person lost or regained write access) needs a new session.
+      if (
+        chat.threadId && current && !current.pendingRequestId && current.mounts && currentSetup(current, skills)
+        && !remountNeeded(current.mounts, projects)
+      ) {
+        const sessionId = chat.threadId;
+        const signal = turn.abortController?.signal;
+        try {
+          const deadline = turnDeadline(turn);
+          const added = projects.flatMap(project => {
+            const mount = mountOf(project);
+            return mount && !current.mounts!.some(item => sameMount(item, mount)) ? [{ project, mount }] : [];
+          });
+          const reported = await verifyMounts(client, sessionId, current.mounts, deadline, added.length > 0);
+          // Projects the conversation took on since the session started are mounted into the running session. A game
+          // the Agent created during a turn was mounted then, by another process: record it instead of mounting it again.
+          for (const { project, mount } of added) {
+            if (!reportsMount(reported, mount)) await mountSessionProject(client, sessionId, project, deadline);
+            current.mounts = [...current.mounts, mount];
+            await deps.persist(turn);
           }
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (errorCode(error) === 'not_found') return rebuildSession(turn);
+          if (error instanceof PilotSessionError) {
+            chat.threadId = undefined;
+            await deps.persist(turn);
+            throw error;
+          }
+          throw new PilotSessionError('pilot_unavailable', 'The cloud Agent is unavailable.', { cause: error });
         }
-        return { sessionId: chat.threadId, fresh: false, ...(game ? { game } : {}) };
+        if (current.gameId !== game?.gameId || current.shelfProjectId !== game?.shelfProjectId) {
+          current.gameId = game?.gameId;
+          current.shelfProjectId = game?.shelfProjectId;
+          if (!current.gameId) delete current.gameId;
+          if (!current.shelfProjectId) delete current.shelfProjectId;
+          await deps.persist(turn);
+        }
+        return { sessionId, fresh: false, ...(game ? { game } : {}), projects };
       }
       const reason: SessionReason = !current
         ? 'first'
         : current.pendingRequestId
           ? 'retry'
-          : !sameGame(current, game)
-            ? 'game-changed'
-            : !currentSetup(current, skills) ? 'upgraded' : 'restarted';
-      return create(turn, game, reason);
+          : !currentSetup(current, skills) || !current.mounts ? 'upgraded' : 'restarted';
+      return create(turn, game, projects, reason);
     },
 
     rebuildSession,

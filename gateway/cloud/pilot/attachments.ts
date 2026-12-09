@@ -33,7 +33,7 @@ const MODEL_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'imag
 /** The attachment kinds a cloud turn accepts; a game attachment only picks the turn's game. */
 const CLOUD_ATTACHMENT_KINDS = new Set(['file', 'folder', 'browser-annotation', 'game-project', 'asset', 'skill', 'motion-template']);
 
-const ATTACHMENTS_TAG = 'openmotion-attachments';
+export const ATTACHMENTS_TAG = 'opendesign_turn_attachments';
 
 export const PILOT_ATTACHMENT_MESSAGES = {
   unsupported: 'The cloud Agent cannot use this kind of attachment. Remove it and send again.',

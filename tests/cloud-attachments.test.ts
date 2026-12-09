@@ -145,7 +145,7 @@ const annotation = (extra: Partial<NonNullable<SuperAgentResourceAttachment['ann
 });
 
 function parse(text: string): Array<Record<string, any>> {
-  const match = /^<openmotion-attachments>\n([\s\S]*)\n<\/openmotion-attachments>$/.exec(text);
+  const match = /^<opendesign_turn_attachments>\n([\s\S]*)\n<\/opendesign_turn_attachments>$/.exec(text);
   assert.ok(match, text);
   return JSON.parse(match[1]);
 }
@@ -354,7 +354,7 @@ test('a cloud turn hands Pilot its uploads from Shelf, and an unknown upload fai
     assert.equal(done.state, 'idle', done.error);
     assert.equal(pilot.received.length, 1);
     const [sent] = pilot.received;
-    assert.ok(sent.text.startsWith('Use these level maps\n\n<openmotion-attachments>'), sent.text);
+    assert.ok(sent.text.startsWith('Use these level maps\n\n<opendesign_turn_attachments>'), sent.text);
     // This conversation has no game, so the files are named but cannot be put where Pilot reads them.
     assert.match(sent.text, /"name": "levels\/one\/map.json"/);
     assert.match(sent.text, /"name": "levels\/two\/map.json"/);

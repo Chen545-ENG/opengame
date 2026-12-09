@@ -26,6 +26,7 @@ import {
   resolveGameArtifactPreviewUrl,
   superAgentConversations,
 } from '../gateway/super-agent.ts';
+import type { SuperAgentResourceAttachment } from '../shared/super-agent.ts';
 import { superAgentHostContext, validHostContext } from '../tracking/host.ts';
 import { normalizeTrackingHost } from '../gateway/media-telemetry.ts';
 import {
@@ -1990,6 +1991,41 @@ test('shared preview-bridge injects safely under strict CSP on Design/Game previ
     ),
     'Error at /motion-api/games/space-invaders/play/main.js:12:4 (token [redacted])',
   );
+  // A cloud design project's signed preview path (OPEND-6489) is redacted the same way.
+  const designPid = '3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e';
+  assert.equal(
+    sanitizePreviewPageUrl(
+      `https://preview.opengame.test/motion-api/design/raw/${designPid}/~t/om_dpt_abc.def-/slides/cover.html?version=v1&omBridge=omb_valid1234`,
+      'https://preview.opengame.test',
+    ),
+    `/motion-api/design/raw/${designPid}/slides/cover.html?version=v1`,
+  );
+  // Without a configured isolated origin, a token-bearing design path still drops both the token and the preview origin.
+  assert.equal(
+    sanitizePreviewPageUrl(`https://preview.opengame.test/motion-api/design/raw/${designPid}/~t/om_dpt_abc.def-/index.html`),
+    `/motion-api/design/raw/${designPid}/index.html`,
+  );
+  assert.equal(
+    sanitizePreviewBridgeText(
+      `Error at https://preview.opengame.test/motion-api/design/raw/${designPid}/~t/om_dpt_abc.def-/app.js:3:9 (token om_dpt_aaa.bbb-)`,
+      'https://preview.opengame.test',
+    ),
+    `Error at /motion-api/design/raw/${designPid}/app.js:3:9 (token [redacted])`,
+  );
+  const designAttachment = sanitizeResourceAttachment({
+    id: 'design-annot',
+    kind: 'browser-annotation',
+    title: 'Hero om_dpt_title.sig-',
+    subtitle: `https://preview.opengame.test/motion-api/design/raw/${designPid}/~t/om_dpt_sub.sig-/index.html`,
+    annotation: {
+      mode: 'select',
+      pageUrl: `https://preview.opengame.test/motion-api/design/raw/${designPid}/~t/om_dpt_page.sig-/index.html?r=0`,
+      comment: 'Tighten the hero',
+      consoleErrors: [`[error] Failed https://preview.opengame.test/motion-api/design/raw/${designPid}/~t/om_dpt_c.sig-/a.png`],
+    },
+  } as SuperAgentResourceAttachment, 'https://preview.opengame.test');
+  assert.equal(designAttachment.kind === 'browser-annotation' && designAttachment.annotation?.pageUrl, `/motion-api/design/raw/${designPid}/index.html?r=0`);
+  assert.doesNotMatch(JSON.stringify(designAttachment), /om_dpt_|~t\/|preview\.opengame\.test/);
 
   // Verify the emitted client bridge sanitizeText regex properly escapes \s (handles game IDs containing 's')
   // and redacts tokens ending in '-'.
@@ -2005,6 +2041,12 @@ test('shared preview-bridge injects safely under strict CSP on Design/Game previ
       'Failed to load https://preview.opengame.test/motion-api/games/space-invaders/play/~t/om_gpt_abc.def-/hero.png?omBridge=omb_valid1234 raw om_gpt_aaa.bbb-',
     ),
     'Failed to load /motion-api/games/space-invaders/play/hero.png raw [redacted]',
+  );
+  assert.equal(
+    runEmittedSanitize(
+      `Failed to load https://preview.opengame.test/motion-api/design/raw/${designPid}/~t/om_dpt_abc.def-/hero.png?omBridge=omb_valid1234 raw om_dpt_aaa.bbb-`,
+    ),
+    `Failed to load /motion-api/design/raw/${designPid}/hero.png raw [redacted]`,
   );
 
   // Verify emitted captureLargestCanvas downscales >1600px canvases onto an offscreen canvas
