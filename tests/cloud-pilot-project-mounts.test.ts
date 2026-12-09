@@ -1,5 +1,5 @@
-// Mounting a conversation's project into its running Pilot session (OPEND-6489), against the mount call agreed
-// with Pilot for pilot-sdk 0.6 (OPEND-6526).
+// Mounting a conversation's project into its running Pilot session (OPEND-6489) with pilot-sdk 0.6 `mountProject`
+// (OPEND-6526).
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { mountSessionProject, PilotSessionError, type PilotProjectMountInput } from '../gateway/cloud/pilot/sessions.ts';
@@ -46,8 +46,7 @@ describe('mountSessionProject (OPEND-6489)', () => {
     }
   });
 
-  it('says so when Pilot cannot mount yet or the project is not in Shelf', async () => {
-    await assert.rejects(mountSessionProject({}, 'session-1', project), code('pilot_unavailable'));
+  it('says so when the project is not in Shelf', async () => {
     const pilot = client(() => ({}));
     await assert.rejects(mountSessionProject(pilot, 'session-1', { projectId: 'motion-1', access: 'rw' }), code('project_binding_unverified'));
     assert.equal(pilot.calls.length, 0);

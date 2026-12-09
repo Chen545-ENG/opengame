@@ -36,7 +36,11 @@ type MountConfig = SessionConfig & { projects?: ProjectInput[] };
 type CreateCall = { requestId: string; config: MountConfig; recorded?: string; threadIdAtCall?: string };
 
 function mounted(input: ProjectInput) {
-  return { name: input.name, shelfProjectId: input.shelfProjectId, path: projectMountPath(input.name, input.access), writable: input.access === 'rw' };
+  const path = projectMountPath(input.name, input.access);
+  return {
+    name: input.name, shelfProjectId: input.shelfProjectId, path, mountPath: path.slice(0, -1),
+    access: input.access, mode: input.access, writable: input.access === 'rw',
+  };
 }
 
 /** A Pilot stand-in that deduplicates session creation by request ID, as Pilot does. */
@@ -76,7 +80,7 @@ function fakePilot() {
       const session = find(sessionId);
       if (!session) throw new SdkLikeError('not_found');
       const projects = [...(session.config.projects ?? []), ...(session.mounts ?? [])];
-      return { sessionId, createdBy: null, state: 'idle', reason: null, queuedInput: false, mounts: projects.map(mounted) };
+      return { sessionId, createdBy: null, state: 'idle' as const, reason: null, queuedInput: false, mounts: projects.map(mounted), skills: [] };
     },
     async mountProject(sessionId: string, input: ProjectInput) {
       mountCalls.push({ sessionId, input });
@@ -534,7 +538,7 @@ describe('Pilot session management', () => {
     const { pilot, chat, sessions } = setup({ skills, mcpUrl: 'https://opengame.example/mcp' });
     await sessions.ensureSession(userTurn(chat, 'm1', 'Hi', 'game-a'));
     const config = pilot.calls[0].config;
-    assert.deepEqual(config.skills, skills);
+    assert.deepEqual(config.skills, [skills]);
     assert.deepEqual(config.mcp, { url: 'https://opengame.example/mcp' });
     assert.equal(chat.remote?.session?.skillsVersion, '1.4.0');
 
@@ -587,7 +591,7 @@ describe('Pilot session management', () => {
     const first = await fixture.sessions.ensureSession(userTurn(fixture.chat, 'm1', 'Make a deck', 'game-a'));
     assert.equal(first.sessionId, 'session-1');
     assert.equal(first.fresh, true);
-    assert.deepEqual(fixture.pilot.calls[0].config.skills, { resourceId: 'prism-res-1', version: '2.1.0-cand1' });
+    assert.deepEqual(fixture.pilot.calls[0].config.skills, [{ resourceId: 'prism-res-1', version: '2.1.0-cand1' }]);
     assert.equal(fixture.pilot.calls[0].config.instructions, buildPilotInstructions());
     assert.equal(fixture.chat.remote?.session?.skillsVersion, '2.1.0-cand1');
 
@@ -601,7 +605,7 @@ describe('Pilot session management', () => {
     const switched = await fixture.sessions.ensureSession(userTurn(fixture.chat, 'm3', 'Compare candidate 2'));
     assert.equal(switched.sessionId, 'session-2');
     assert.equal(switched.fresh, true);
-    assert.deepEqual(fixture.pilot.calls[1].config.skills, { resourceId: 'prism-res-1', version: '2.1.0-cand2' });
+    assert.deepEqual(fixture.pilot.calls[1].config.skills, [{ resourceId: 'prism-res-1', version: '2.1.0-cand2' }]);
     assert.equal(fixture.chat.remote?.session?.skillsVersion, '2.1.0-cand2');
     assert.equal(fixture.logs.at(-1)!.detail.reason, 'upgraded');
 
@@ -609,7 +613,7 @@ describe('Pilot session management', () => {
     const locked = createPilotSessions({ ...sessionDeps(fixture), skills: baseSkills, env: denyEnv });
     const reverted = await locked.ensureSession(userTurn(fixture.chat, 'm4', 'Back to stable'));
     assert.equal(reverted.sessionId, 'session-3');
-    assert.deepEqual(fixture.pilot.calls[2].config.skills, baseSkills);
+    assert.deepEqual(fixture.pilot.calls[2].config.skills, [baseSkills]);
     assert.equal(fixture.chat.remote?.session?.skillsVersion, '2.0.0-stable');
   });
 

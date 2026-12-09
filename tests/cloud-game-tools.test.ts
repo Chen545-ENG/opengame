@@ -439,7 +439,7 @@ describe('cloud game tools', () => {
       mountProject: async (_owner, turn, project): Promise<PilotProjectMount> => {
         mounts.push({ chatId: turn.chatId, turnId: turn.turnId, ...project });
         if (failMount) throw new PilotSessionError('pilot_unavailable', 'Pilot is restarting.');
-        return { name: project.projectId, shelfProjectId: project.shelfProjectId!, path: `/workspace/projects/${project.projectId}/`, writable: true };
+        return { name: project.projectId, shelfProjectId: project.shelfProjectId!, path: `/workspace/projects/${project.projectId}/`, access: 'rw', writable: true };
       },
     });
     const chatId = 'chat-that-creates';
@@ -472,7 +472,7 @@ describe('cloud game tools', () => {
     const creator = createCloudGameTools({
       storeFor, shelf: shelf.client, projects, revisionWaitMs: WAIT_MS, tmpDir: snapshotDir,
       mountProject: async (_owner, _turn, project) =>
-        ({ name: project.projectId, shelfProjectId: project.shelfProjectId!, path: `/workspace/projects/${project.projectId}/`, writable: true }),
+        ({ name: project.projectId, shelfProjectId: project.shelfProjectId!, path: `/workspace/projects/${project.projectId}/`, access: 'rw', writable: true }),
     });
     const chatId = 'chat-that-copies';
     const duplicate = { action: 'duplicate' as const, requestId: 'req-copy', sourceGameId: gameId };

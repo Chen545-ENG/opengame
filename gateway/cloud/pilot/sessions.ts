@@ -15,7 +15,7 @@
  *   Shelf-backed sessions must attest their project before each turn. Timeouts and unavailability
  *   preserve the current session because a new session loses the conversation's context.
  * - A new session's first input carries a local summary of the earlier conversation (`sessionSummary`).
- * - A session gets OpenDesign's generalized System Prompt + 8-Skill package from Prism (`skills: { resourceId, version }`)
+ * - A session gets OpenDesign's generalized System Prompt + 8-Skill package from Prism (`skills: [{ resourceId, version }]`)
  *   and OpenGame's cloud MCP endpoint, where the Agent calls the `opendesign_*` tools with the per-turn token `run.ts`
  *   sends (OPEND-6188). `createSession` passes `buildPilotInstructions()` as a safe fallback for unpinned environments,
  *   older skill-only Prism versions, and zero-downtime rolling deploys; Pilot overrides it whenever the pinned Prism
@@ -25,13 +25,20 @@
  * `PilotSessionError` with a `code` the caller maps to a message.
  */
 import { randomUUID } from 'node:crypto';
-import type { PilotClient, SessionConfig, SessionSkillsConfig } from '@powerformer-internal/pilot-sdk';
+import type {
+  PilotClient,
+  PilotProjectMount,
+  PilotProjectMountInput,
+  SessionConfig,
+  SessionMountSnapshot,
+  SessionSkillPackageConfig,
+} from '@powerformer-internal/pilot-sdk';
 import { MCP_HTTP_PATH } from '../../../shared/mcp-http.ts';
 import { runtimeEnv, type RuntimeEnv } from '../../../shared/runtime-env.ts';
 import type { SuperAgentChat, SuperAgentPilotMount, SuperAgentPilotSession } from '../../../shared/super-agent.ts';
 import { conversationDigest } from '../../conversation-digest.ts';
 import { observePilotRequest } from '../../../src/observability/metrics.ts';
-import { projectMountPath, type ProjectAccess } from '../../../shared/agent-projects.ts';
+import { projectMountPath } from '../../../shared/agent-projects.ts';
 import type { ChatProjectRecord, ChatProjectStore } from '../../../src/contracts/agent-chat-projects.ts';
 import { chatProjectStoreFor, pilotWriteAccessFor } from '../../chat-project-bindings.ts';
 import { pilotClient } from './client.ts';
@@ -56,7 +63,7 @@ export interface PilotTurn {
 export type PilotSessionGame = { gameId: string; shelfProjectId?: string };
 
 /** OpenDesign's generalized System Prompt + Skills package in Prism, pinned to one version per environment. */
-export type PilotSkills = SessionSkillsConfig;
+export type PilotSkills = SessionSkillPackageConfig;
 
 /** The Prism resource of OpenGame's Skills package, unless `APP_PILOT_SKILLS_RESOURCE_ID` names another. */
 export const DEFAULT_PILOT_SKILLS_RESOURCE_ID = '01306d95-1eac-45cd-a2f4-35759cd20c0d';
@@ -120,7 +127,7 @@ export type PilotSession = {
 };
 
 /** The Pilot SDK client calls used for a cloud turn. */
-export type PilotSessionsClient = Pick<PilotClient, 'createSession' | 'getSession' | 'sendInput' | 'cancel' | 'getInput' | 'waitForInput' | 'events' | 'readHistory'>;
+export type PilotSessionsClient = Pick<PilotClient, 'createSession' | 'getSession' | 'mountProject' | 'sendInput' | 'cancel' | 'getInput' | 'waitForInput' | 'events' | 'readHistory'>;
 
 /** Session management as used by the turn runner (OPEND-5966). */
 export interface PilotSessions {
@@ -223,12 +230,8 @@ function currentSetup(record: SuperAgentPilotSession, skills: PilotSkills | unde
   return record.instructionsVersion === PILOT_INSTRUCTIONS_VERSION && record.skillsVersion === skills?.version;
 }
 
-/** The mounts Pilot reports for a session in `pilot-sdk` 0.6 (`GET /v1/sessions/{id}`, OPEND-6526). */
-type PilotSessionMounts = { sessionId: string; mounts?: PilotProjectMount[] };
-
-/** Checks that Pilot mounted each project where the contract says. */
 /** Whether Pilot reports `mount` where the contract puts it. */
-function reportsMount(reported: readonly PilotProjectMount[], mount: SuperAgentPilotMount): boolean {
+function reportsMount(reported: readonly SessionMountSnapshot[], mount: SuperAgentPilotMount): boolean {
   const path = projectMountPath(mount.projectId, mount.access);
   return reported.some(item => item.name === mount.projectId && item.shelfProjectId === mount.shelfProjectId
     && item.path === path && item.writable === (mount.access === 'rw'));
@@ -244,9 +247,9 @@ async function verifyMounts(
   expected: readonly SuperAgentPilotMount[],
   signal: AbortSignal,
   always = false,
-): Promise<PilotProjectMount[]> {
+): Promise<SessionMountSnapshot[]> {
   if (!expected.length && !always) return [];
-  const status = await observePilotRequest('get_session', () => client.getSession(sessionId, signal)) as unknown as PilotSessionMounts;
+  const status = await observePilotRequest('get_session', () => client.getSession(sessionId, signal));
   const mounted = status.sessionId === sessionId ? status.mounts ?? [] : [];
   if (!expected.every(mount => reportsMount(mounted, mount))) {
     throw new PilotSessionError('project_binding_unverified', 'The cloud Agent could not confirm the projects mounted for this conversation.');
@@ -254,26 +257,18 @@ async function verifyMounts(
   return mounted;
 }
 
-/** What OpenGame asks Pilot to mount: the directory is named after the project, never its Shelf ID (OPEND-6489). */
-export type PilotProjectMountInput = { shelfProjectId: string; name: string; access: ProjectAccess };
-
-/** A project mount as Pilot reports it; written into the turn context as it is (OPEND-6526). */
-export type PilotProjectMount = { name: string; shelfProjectId: string; path: string; writable: boolean };
-
 /**
- * The mid-session mount call agreed with Pilot for `pilot-sdk` 0.6 (`POST /v1/sessions/{id}/mounts`, OPEND-6526).
- * `pilot-sdk` 0.5 has no such call.
+ * What OpenGame asks Pilot to mount and how Pilot reports it. The directory is named after the project, never its
+ * Shelf ID (OPEND-6489).
  */
-export type PilotMountClient = {
-  mountProject(sessionId: string, input: PilotProjectMountInput, signal?: AbortSignal): Promise<PilotProjectMount>;
-};
+export type { PilotProjectMount, PilotProjectMountInput };
 
 /**
  * Mounts one of the conversation's projects into its running Pilot session and checks Pilot mounted it where the
  * contract says: `/workspace/projects/<id>/` writable or `/workspace/refs/<id>/` read-only.
  */
 export async function mountSessionProject(
-  client: object,
+  client: Pick<PilotClient, 'mountProject'>,
   sessionId: string,
   project: Pick<ChatProjectRecord, 'projectId' | 'shelfProjectId' | 'access'>,
   signal?: AbortSignal,
@@ -281,12 +276,8 @@ export async function mountSessionProject(
   if (!project.shelfProjectId) {
     throw new PilotSessionError('project_binding_unverified', 'This project is not kept in Shelf, so it cannot be mounted.');
   }
-  const mounter = client as Partial<PilotMountClient>;
-  if (typeof mounter.mountProject !== 'function') {
-    throw new PilotSessionError('pilot_unavailable', 'The cloud Agent cannot mount a project into a running session yet.');
-  }
   const input: PilotProjectMountInput = { shelfProjectId: project.shelfProjectId, name: project.projectId, access: project.access };
-  const mount = await observePilotRequest('mount_project', () => mounter.mountProject!(sessionId, input, signal));
+  const mount = await observePilotRequest('mount_project', () => client.mountProject(sessionId, input, signal));
   if (
     mount?.name !== input.name || mount.shelfProjectId !== input.shelfProjectId
     || mount.path !== projectMountPath(input.name, input.access) || mount.writable !== (input.access === 'rw')
@@ -296,9 +287,6 @@ export async function mountSessionProject(
   return mount;
 }
 
-/** A new session's settings in `pilot-sdk` 0.6: every project to mount, each under its own ID (OPEND-6526). */
-type SessionConfigWithProjects = SessionConfig & { projects?: PilotProjectMountInput[] };
-
 /** Pass every mountable project of the conversation so the Pilot sandbox mounts them. */
 function sessionConfig(
   model: { provider: string; id: string },
@@ -306,7 +294,7 @@ function sessionConfig(
   mounts: readonly SuperAgentPilotMount[],
   skills: PilotSkills | undefined,
   mcpUrl: string | undefined,
-): SessionConfigWithProjects {
+): SessionConfig {
   return {
     modelProvider: model.provider,
     modelId: model.id,
@@ -314,7 +302,7 @@ function sessionConfig(
     ...(mounts.length
       ? { projects: mounts.map(mount => ({ shelfProjectId: mount.shelfProjectId, name: mount.projectId, access: mount.access })) }
       : {}),
-    ...(skills ? { skills: { resourceId: skills.resourceId, version: skills.version } } : {}),
+    ...(skills ? { skills: [{ resourceId: skills.resourceId, version: skills.version }] } : {}),
     ...(mcpUrl ? { mcp: { url: mcpUrl } } : {}),
   };
 }

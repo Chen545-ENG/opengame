@@ -385,11 +385,11 @@ type SendResult =
 type FinalInput = Awaited<ReturnType<PilotInputClient['waitForInput']>>;
 
 /**
- * The revisions a completed input reports in `pilot-sdk` 0.6, by Shelf project (OPEND-6526): Pilot commits every
- * mount before it ends the input. Absent from `pilot-sdk` 0.5 and ignored when malformed.
+ * The revisions a completed input reports, by Shelf project (OPEND-6526): Pilot commits every mount before it ends
+ * the input. Absent when nothing was committed, and ignored when malformed.
  */
 function finalRevisions(final: FinalInput): Record<string, string> | undefined {
-  const value = (final as { revisions?: unknown }).revisions;
+  const value: unknown = final.state === 'completed' ? final.revisions : undefined;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const entries = Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].trim() !== '');
   return entries.length ? Object.fromEntries(entries) : undefined;
