@@ -6866,7 +6866,7 @@ describe('Cloud game publication', () => {
       }),
     });
     const status = async () => (await f.request(f.publication, { headers: f.headers })).json();
-    const confirm = (url: string, headers = f.headers) => f.request(url, {
+    const confirm = (url: string, headers: Record<string, string> = f.headers) => f.request(url, {
       method: 'POST', headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded',
         'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-User': '?1' },
       body: new URLSearchParams({ decision: 'approve' }),
@@ -6878,7 +6878,9 @@ describe('Cloud game publication', () => {
     const pending = await initial.json();
     assert.equal(pending.code, 'PUBLISH_APPROVAL_REQUIRED');
     assert.equal((await status()).active, null);
-    assert.equal((await f.request(pending.approvalUrl, { headers: f.headers })).status, 200);
+    const page = await f.request(pending.approvalUrl, { headers: f.headers });
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get('referrer-policy'), 'strict-origin');
     const signedOut = await f.request(pending.approvalUrl);
     assert.equal(signedOut.status, 401);
     assert.match(await signedOut.text(), /Sign in to approve/);
@@ -6888,6 +6890,19 @@ describe('Cloud game publication', () => {
     const peer = await f.session({ ...f.actor, userId: randomUUID() });
     assert.equal((await confirm(pending.approvalUrl, peer)).status, 404);
     assert.equal((await f.request(pending.approvalUrl, { headers: agentHeaders })).status, 401);
+    for (const origin of ['https://other.example.test', 'null']) {
+      assert.equal((await confirm(pending.approvalUrl, { ...f.headers, Origin: origin })).status, 403);
+    }
+    const missingOrigin = await confirm(pending.approvalUrl, { Cookie: f.headers.Cookie });
+    assert.equal(missingOrigin.status, 403);
+    assert.match(await missingOrigin.text(), /Approval unavailable/);
+    const missingMetadata = await f.request(pending.approvalUrl, {
+      method: 'POST', headers: { ...f.headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ decision: 'approve' }),
+    });
+    assert.equal(missingMetadata.status, 403);
+    assert.match(await missingMetadata.text(), /Approval unavailable/);
+    assert.equal((await call('publish', pending.approvalId)).status, 409);
     assert.equal((await confirm(pending.approvalUrl)).status, 200);
     await writeFile(path.join(f.root, 'index.html'), '<html><body>Updated fixture</body></html>');
     const staleContent = await call('publish', pending.approvalId);
