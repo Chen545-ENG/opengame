@@ -20,6 +20,7 @@ import { PlatformStepFlow } from './PlatformStepControls';
 import { useOpenDesignPublishSignIn } from './useOpenDesignPublishSignIn';
 import { reportGamePublishClick } from './gamePublishTracking';
 import { GameShareStatsCard } from '../../components/GameShareStatsCard';
+import { FirstExportUpsellBar } from '../../motion/monetization/FirstExportUpsellBar';
 import { webPublishClient } from '../../components/webPublishClient';
 import type { WebPublishStatusResponse } from '../../../../shared/web-publish';
 import type { GameComplianceAuditSummary } from '../../../../shared/game-contract';
@@ -666,11 +667,14 @@ function OpenDesignChoice({
   return (
     <div className="om-gp-od-block">
       {liveUrl ? (
-        <div className="om-gp-od-line" data-done>
-          <RemixIcon name="checkbox-circle-fill" size={14} />
-          <span className="om-gp-od-line-text">{t('Live on OpenDesign')}</span>
-          <CompactLink url={liveUrl} accountState={shareStatus?.accountState ?? account?.state} onNotify={onNotify} />
-        </div>
+        <>
+          <div className="om-gp-od-line" data-done>
+            <RemixIcon name="checkbox-circle-fill" size={14} />
+            <span className="om-gp-od-line-text">{t('Live on OpenDesign')}</span>
+            <CompactLink url={liveUrl} accountState={shareStatus?.accountState ?? account?.state} onNotify={onNotify} />
+          </div>
+          <FirstExportUpsellBar studioId="game" pageName="creative_studio" />
+        </>
       ) : (
         <div className="om-gp-od-line" data-failed={session.linkError ? true : undefined}>
           <label className="om-gp-od-line-text">

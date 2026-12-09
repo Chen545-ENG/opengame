@@ -46,7 +46,11 @@ import { registeredProvider } from '../../../shared/provider-registry';
 import { createOfferVisit } from './offerTracking';
 import { ProviderSetupNotice, GenerationSignInNotice, GenerationUpgradeNotice } from './ProviderSetupNotice';
 import { setPendingAttribution } from './entitlementAttribution';
-import { detectMonetizationGateFromError, openMonetizationGate, openResolutionGate } from './monetization/monetizationGateBus';
+import { detectMonetizationGateFromError, openBalanceGate, openMonetizationGate, openResolutionGate } from './monetization/monetizationGateBus';
+import { newCampaignEntryId } from './campaignAttribution';
+import { saveUpgradeIntent } from './upgradeIntent';
+import { trackV2ElementClicked } from './trackingV2';
+import { mapCreativePageToV2Page } from '../router/routeRegistry';
 import { StudioFreeGateCard } from './monetization/StudioFreeGateCard';
 import { send } from './reporting';
 import { getStudioRandomInspirations, pickNextRandomInspiration } from '../super-agent/studioPromptStarters';
@@ -728,7 +732,49 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
     : gateway && !failed && !cloudModelsUnavailable && (studio ? compatible.length > 0 : choices.length > 0) ? (studio
     ? <CreationModelPicker models={compatible} providers={gateway.status.providers} selected={preferred} appearance={formAppearance} layout={pickerLayout} active={active}
       hideProvider={unifiedCloudOnly}
-      accountPrompt={accountPrompt} providerNotice={isDock ? undefined : providerNotice} providerHeading={providerHeading} modelHeading={studioModelHeading} disabled={busy} onChoose={chooseModel} popupClassName={formPopupClass} onManageProviders={modelProvidersEnabled ? openModelSettings : undefined} onConfigureProvider={configureProvider} />
+      accountPrompt={accountPrompt} providerNotice={isDock ? undefined : providerNotice} providerHeading={providerHeading} modelHeading={studioModelHeading} disabled={busy} onChoose={chooseModel}
+      onLockedModelClick={lockedModel => {
+        const entryId = newCampaignEntryId();
+        trackV2ElementClicked(
+          {
+            page: mapCreativePageToV2Page(trackingPage),
+            area: 'entitlement_gate',
+            element: hostedGuest ? 'sign_in' : 'upgrade',
+            hook_id: 'model_switcher_gate',
+            entry_id: entryId,
+          },
+          { studio: effectiveStudioId },
+        );
+        if (hostedGuest) {
+          const savedDraft = Boolean(autoSubmitDraftKey && !draft.target);
+          if (savedDraft && autoSubmitDraftKey) {
+            savePersistedStudioDraft(autoSubmitDraftKey, { ...draft, model: lockedModel.id });
+          }
+          saveUpgradeIntent(
+            { hookId: 'model_picker_upgrade', entryId, studioId: effectiveStudioId, modality: draft.modality },
+            'upgrade_sign_in_retry',
+          );
+          openEntitlementModal({
+            mode: 'guest',
+            hookId: 'model_picker_upgrade',
+            entryId,
+            preferPopup: true,
+            draftPreserved: savedDraft && Boolean(draft.prompt.trim()),
+            returnTo: currentReturnToPath(),
+            attribution: { studioId: effectiveStudioId, modality: draft.modality },
+          });
+          return;
+        }
+        openBalanceGate({
+          reason: 'plan_not_included',
+          pageName: trackingPage,
+          studioId: effectiveStudioId,
+          modality: draft.modality,
+          entryId,
+          hookId: 'model_picker_upgrade',
+        });
+      }}
+      popupClassName={formPopupClass} onManageProviders={modelProvidersEnabled ? openModelSettings : undefined} onConfigureProvider={configureProvider} />
     : <GenerationModelPickers models={choices} preferred={preferred} modelHeading={modelHeading} disabled={busy} onChoose={chooseModel} />) : <>
     {!isDock && modelHeading}
     {failed
@@ -777,6 +823,7 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
         mode: 'guest',
         hookId: 'studio_generate',
         returnTo: currentReturnToPath(),
+        draftPreserved: canPersistAndAutoSubmit && Boolean(draft.prompt.trim()),
         attribution: { studioId: effectiveStudioId, modality: draft.modality },
         ...(canPersistAndAutoSubmit && autoSubmitDraftKey
           ? { onAuthCancel: () => clearGuestStudioAutoSubmit(autoSubmitDraftKey) }
