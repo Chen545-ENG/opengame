@@ -537,6 +537,11 @@ export async function approveSuperAgentAction(
   return res;
 }
 
+/** `EventSource.CLOSED`: the browser will not reconnect this stream by itself. */
+const EVENT_SOURCE_CLOSED = 2;
+const STREAM_REOPEN_BASE_MS = 1_000;
+const STREAM_REOPEN_MAX_MS = 30_000;
+
 export function subscribeSuperAgentChat(
   id: string,
   onChat: (chat: SuperAgentChat) => void,
@@ -549,6 +554,8 @@ export function subscribeSuperAgentChat(
   /** The SSE ID of the event `current` came from; a patch applies only to that state. */
   let currentEventId = '';
   let closed = false;
+  let reopenTimer: ReturnType<typeof setTimeout> | null = null;
+  let reopenAttempt = 0;
   const isCurrent = () => {
     if (closed) return false;
     if (owner === superAgentCacheOwner()) return true;
@@ -567,6 +574,7 @@ export function subscribeSuperAgentChat(
     source = new EventSource(`${SUPER_AGENT_API}/chats/${encodeURIComponent(id)}/events`);
     source.addEventListener('chat', event => {
       if (!isCurrent()) return;
+      reopenAttempt = 0;
       try {
         show(JSON.parse((event as MessageEvent).data) as SuperAgentChat);
         currentEventId = (event as MessageEvent).lastEventId;
@@ -594,12 +602,41 @@ export function subscribeSuperAgentChat(
       if (!closed) open();
     });
     source.onerror = () => {
-      if (isCurrent()) onError?.();
+      if (!isCurrent()) return;
+      onError?.();
+      // The browser retries a dropped stream by itself, but a stream answered with an error status (a 503
+      // during a rolling deploy) stays closed for good.
+      if (source.readyState === EVENT_SOURCE_CLOSED) reopenAfterClose();
     };
+  };
+  const reopenAfterClose = () => {
+    if (closed || reopenTimer !== null) return;
+    const delay = Math.min(STREAM_REOPEN_MAX_MS, STREAM_REOPEN_BASE_MS * 2 ** reopenAttempt);
+    reopenAttempt += 1;
+    reopenTimer = setTimeout(() => {
+      reopenTimer = null;
+      if (!isCurrent()) return;
+      // EventSource hides the status that closed it. The conversation request tells a conversation that is
+      // gone or no longer readable apart from a restarting or briefly unavailable server.
+      void getSuperAgentChat(id, { fresh: true }).then(
+        () => {
+          if (isCurrent()) open();
+        },
+        (error: unknown) => {
+          if (!isCurrent()) return;
+          const status = (error as { status?: unknown } | null)?.status;
+          if (status === 401 || status === 403 || status === 404) return;
+          if ((error as { name?: unknown } | null)?.name === 'AbortError') return;
+          reopenAfterClose();
+        },
+      );
+    }, delay);
   };
   open();
   return () => {
     closed = true;
+    if (reopenTimer !== null) clearTimeout(reopenTimer);
+    reopenTimer = null;
     source.close();
   };
 }
