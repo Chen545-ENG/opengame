@@ -2389,7 +2389,7 @@ async function readGalleryCard(dir: string, id: string, source: 'template' | 'mi
 
 async function galleryCard(metadata: StoredGame, dir: string, id: string, source: 'template' | 'mine', templatePublicationId?: string, verifyShelf?: (stored: StoredGame) => string | undefined | Promise<string | undefined>): Promise<GameCard> {
   const api = runtimeEnv.deploymentMode() === 'cloud' ? '/motion-api' : '/api';
-  const urls = gameCardUrls(id, api, metadata.cover, cleanGamePath, templatePublicationId);
+  const urls = gameCardUrls(id, api, metadata.cover, cleanGamePath, templatePublicationId, source === 'mine' ? metadata.updatedAt : undefined);
   const shelfProjectId = await verifyShelf?.(metadata);
   const { rawPrompt: _rawPrompt, kit: _kit, trailer: _storedTrailer, pristineTemplateCopy: _pristineTemplateCopy, localSelfTestGate: _localSelfTestGate, selfTestVerification: rawSelfTest, visualRevision: _visualRevision, visualVerification: _visualVerification, gameplayScreenshots: rawScreenshots, metadataEdited: _metadataEdited, shareStats: _storedShareStats, templateBrief: _templateBrief, templatePublicationId: _claimedPin, shelfProjectId: _claimedProject, shelfRevision, deliveredShelfRevision, shelfRemixReceiptKey: _receiptKey, shelfFiles: _filesDigest, createRequest: _createRequest, originSurface: _originSurface, sidebarHidden: _sidebarHidden, ...stored } = metadata;
   if (stored.i18n?.['pt-br']) stored.i18n['pt-BR'] ??= stored.i18n['pt-br'];

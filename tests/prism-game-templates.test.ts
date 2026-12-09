@@ -368,7 +368,7 @@ test('remix copies the selected Prism publication after rotation and honors with
   assert.equal(first.game.templatePublicationId, undefined);
   assert.equal(first.game.shelfProjectId, undefined);
   assert.equal(first.game.shelfRevision, undefined);
-  assert.equal(first.game.cover, `/motion-api/games/${first.game.id}/play/assets/pixel.png`);
+  assert.equal(first.game.cover, `/motion-api/games/${first.game.id}/play/assets/pixel.png?updatedAt=${encodeURIComponent(first.game.updatedAt)}`);
   const localMetadata = JSON.parse(await readFile(path.join(service.root, first.game.id, 'game.json'), 'utf8'));
   assert.equal(localMetadata.cover, 'assets/pixel.png');
   assert.equal(localMetadata.title, 'Game 1');
@@ -463,7 +463,7 @@ test('remix copies the selected Prism publication after rotation and honors with
     assert.deepEqual((await readdir(peer.root)).filter(name => name.startsWith('.remix-stage-')), [path.basename(abandoned)]);
     assert.equal(projects.size, 1);
     assert.equal(result.game.shelfProjectId, 'project-1');
-    assert.equal(result.game.cover, `/motion-api/games/${result.game.id}/play/assets/pixel.png`);
+    assert.equal(result.game.cover, `/motion-api/games/${result.game.id}/play/assets/pixel.png?updatedAt=${encodeURIComponent(result.game.updatedAt)}`);
     assert.deepEqual(await readdir(path.join(peer.root, result.game.id)), ['game.json']);
     assert.equal((await peer.get(result.game.id)).shelfRevision, 'rev-1');
     await assert.rejects(peer.staticFile(result.game.id, 'index.html'), { status: 503 });
