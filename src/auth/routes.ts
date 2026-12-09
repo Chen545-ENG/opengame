@@ -1967,10 +1967,14 @@ function renderAuthPopupCallbackResponse(options: {
       const parsedReqUrl = new URL(c.req.url);
       const expectedAppUserIdParam = c.req.query('expectedAppUserId')?.trim() || null;
       const expectedSessionParam = c.req.query('expectedSession')?.trim() || null;
+      const expectedWorkspaceParam = c.req.query('expectedExternalWorkspaceId')?.trim() || null;
       const requireAuth =
         c.req.query('requireAuth') === '1' ||
         Boolean(expectedAppUserIdParam) ||
-        Boolean(expectedSessionParam);
+        Boolean(expectedSessionParam) ||
+        Boolean(expectedWorkspaceParam);
+      const consoleTarget = !isPublicPricingTargetPath(targetPath);
+      let externalWorkspaceId: string | null = null;
 
       const cookies = parseCookies(c.req.header('cookie'));
       const rawSession = readBrowserSessionToken(cookies);
@@ -1998,6 +2002,10 @@ function renderAuthPopupCallbackResponse(options: {
         if (effectiveExpected) {
           retryUrl.searchParams.set('expectedAppUserId', effectiveExpected);
         }
+        const workspaceExpectation = expectedWorkspaceParam || externalWorkspaceId;
+        if (consoleTarget && workspaceExpectation) {
+          retryUrl.searchParams.set('expectedExternalWorkspaceId', workspaceExpectation);
+        }
         if (options?.unavailable) {
           retryUrl.searchParams.set('unavailable', '1');
         } else {
@@ -2011,6 +2019,7 @@ function renderAuthPopupCallbackResponse(options: {
         reauthUrl.searchParams.delete('expectedSession');
         reauthUrl.searchParams.delete('expectedAppUserId');
         reauthUrl.searchParams.delete('unavailable');
+        reauthUrl.searchParams.delete('expectedExternalWorkspaceId');
         if (requestsFreshSignIn) reauthUrl.searchParams.delete('auth_cancelled');
         if (options?.markReauth) {
           reauthUrl.searchParams.set('reauth', '1');
@@ -2026,7 +2035,13 @@ function renderAuthPopupCallbackResponse(options: {
         } else if (options?.promptLogin) {
           params.set('prompt', 'login');
         }
-        params.set('returnTo', buildReauthReturnToPath({ markReauth: options?.markReauth }));
+        // A new sign-in can restore the default workspace rather than the
+        // original selection. Do not automatically resume a financial intent
+        // after that transition (including explicit account switches).
+        const reopenSubscription = consoleTarget && (options?.switchAccount || expectedWorkspaceParam || externalWorkspaceId);
+        params.set('returnTo', reopenSubscription
+          ? '/settings/subscription'
+          : buildReauthReturnToPath({ markReauth: options?.markReauth }));
         return `/auth/login?${params.toString()}`;
       };
       const authRequiredResponse = (code: 'UNAUTHORIZED' | 'REAUTH_REQUIRED', errorMessage: string, options?: { promptLogin?: boolean; markReauth?: boolean }) => {
@@ -2035,7 +2050,8 @@ function renderAuthPopupCallbackResponse(options: {
           markReauth: options?.markReauth,
         });
         if (prefersHtml) {
-          if (deps.oidc && !cancelledFreshSignIn && !(options?.markReauth && isReauthReturn)) {
+          const mustReopenSubscription = consoleTarget && Boolean(expectedWorkspaceParam || externalWorkspaceId);
+          if (deps.oidc && !mustReopenSubscription && !cancelledFreshSignIn && !(options?.markReauth && isReauthReturn)) {
             return c.redirect(loginHref, 302);
           }
           return htmlNoticeResponse(
@@ -2043,7 +2059,9 @@ function renderAuthPopupCallbackResponse(options: {
             renderUpgradeHandoffNoticeHtml({
               title: 'Sign in to OpenDesign',
               heading: 'Sign in required to continue',
-              message: errorMessage,
+              message: mustReopenSubscription
+                ? `${errorMessage} After signing in, select the intended workspace and reopen subscription management.`
+                : errorMessage,
               primaryHref: loginHref,
               primaryLabel: 'Sign in',
               secondaryHref: '/',
@@ -2167,9 +2185,11 @@ function renderAuthPopupCallbackResponse(options: {
             'Your session has expired. Please sign in again before upgrading.',
           );
         }
+        externalWorkspaceId = resolved.auth.externalWorkspaceId ?? null;
         const enriched = await amrIdentity.verifyAndEnrichAuthContext(deps.store, resolved.auth);
         authUserId = enriched.authUserId ?? null;
         appUserId = enriched.appUserId ?? null;
+        externalWorkspaceId = enriched.externalWorkspaceId ?? null;
         if (expectedAppUserIdParam && appUserId !== expectedAppUserIdParam) {
           return accountMismatchResponse(
             'Your signed-in account changed before retrying upgrade. Please reopen Pricing from the active account.',
@@ -2190,6 +2210,18 @@ function renderAuthPopupCallbackResponse(options: {
         return unavailableResponse(appUserId);
       }
 
+      if (consoleTarget && expectedWorkspaceParam && externalWorkspaceId !== expectedWorkspaceParam) {
+        const message = 'Your active workspace changed before opening billing. Please reopen subscription management from the intended workspace.';
+        return prefersHtml
+          ? htmlNoticeResponse(409, renderUpgradeHandoffNoticeHtml({
+              title: 'Workspace Changed',
+              heading: 'Active workspace changed',
+              message,
+              primaryHref: '/',
+              primaryLabel: 'Back to Studio',
+            }))
+          : c.json({ code: 'WORKSPACE_MISMATCH', error: message }, 409);
+      }
       if (!authUserId || !appUserId) {
         return authRequiredResponse(
           'REAUTH_REQUIRED',
@@ -2215,12 +2247,23 @@ function renderAuthPopupCallbackResponse(options: {
         );
       }
 
+      if (consoleTarget && !externalWorkspaceId) {
+        return unavailableResponse(appUserId);
+      }
+
+      // AMR Dashboard selects workspaces by its own ID, not our local UUID.
+      // Only the verified session may supply that ID; client query parameters
+      // are an expectation for detecting a changed workspace, never authority.
+      const ticketTarget = new URL(targetPath, 'https://example.invalid');
+      if (consoleTarget && externalWorkspaceId) {
+        ticketTarget.searchParams.set('workspaceId', externalWorkspaceId);
+      }
       try {
         const ticket = await amrIdentity.createOneTapHandoffTicket({
           authUserId,
           appUserId,
           sessionProof,
-          targetPath,
+          targetPath: ticketTarget.pathname + ticketTarget.search,
         });
         if (isSafeOpenDesignHandoffUrl(ticket.handoffUrl, deps.config)) {
           return c.redirect(ticket.handoffUrl, 302);
@@ -2247,8 +2290,8 @@ function renderAuthPopupCallbackResponse(options: {
       return unavailableResponse(appUserId);
     });
   } else {
-    // Fallback when AMR identity handoff is not configured (e.g. standalone OIDC without AMR client
-    // or dev mode) so browser Pricing/Manage-subscription links never land on a 404.
+    // When handoff is not configured, keep public Pricing and development
+    // links working, but do not open unbound billing for hosted OIDC users.
     app.get('/auth/upgrade-handoff', (c) => {
       c.header('Cache-Control', 'no-store');
       c.header('Pragma', 'no-cache');
@@ -2268,6 +2311,24 @@ function renderAuthPopupCallbackResponse(options: {
       }
       const attributionParams = extractUpgradeAttributionParams(c.req.url);
       const targetPath = resolveSafeUpgradeTargetPath(c.req.query('targetPath'), attributionParams);
+      const requiresBinding =
+        c.req.query('requireAuth') === '1' ||
+        Boolean(c.req.query('expectedAppUserId')?.trim()) ||
+        Boolean(c.req.query('expectedSession')?.trim()) ||
+        Boolean(c.req.query('expectedExternalWorkspaceId')?.trim()) ||
+        Boolean(readBrowserSessionToken(parseCookies(c.req.header('cookie'))));
+      if (deps.config.AUTH_MODE === 'oidc' && (requiresBinding || !isPublicPricingTargetPath(targetPath))) {
+        const message = 'Subscription management is unavailable because this environment cannot verify your billing account and workspace.';
+        return prefersHtmlResponse(c.req.header('accept'))
+          ? htmlNoticeResponse(503, renderUpgradeHandoffNoticeHtml({
+              title: 'Subscription Management Unavailable',
+              heading: 'Unable to verify billing handoff',
+              message,
+              primaryHref: '/',
+              primaryLabel: 'Back to Studio',
+            }))
+          : c.json({ code: 'SERVICE_UNAVAILABLE', error: message }, 503);
+      }
       const fallbackUrl = resolveFallbackUpgradeRedirectUrl(targetPath, deps.config);
       if (fallbackUrl) {
         return c.redirect(fallbackUrl, 302);
