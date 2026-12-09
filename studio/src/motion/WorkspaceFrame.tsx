@@ -1,3 +1,4 @@
+import { useNb3GiftJobRefresh } from './nb3GiftRefresh';
 import { queueSuperAgentHandoff } from './superAgentHandoff';
 import { type SuperAgentHandoffPayload } from '../../../shared/capability-hub';
 import { AuthRecoveryNotice } from './authRecovery';
@@ -498,7 +499,8 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
   }, [editorActive, openSettings, toggleSidebar]);
   const cloudWeb = useCloudWebMode();
   const [sourceUpdateAnchor, setSourceUpdateAnchor] = useState<HTMLElement | null>(null);
-  const { account: hostedAccount } = useAccountSummary({ eager: false });
+  const { account: hostedAccount, refresh: refreshHostedAccount } = useAccountSummary({ eager: false });
+  useNb3GiftJobRefresh(cloudWeb && hostedAccount?.state === 'signed-in', refreshHostedAccount);
   const guestMode = cloudWeb && Boolean(workspace.authRequired);
   useEffect(() => {
     if (!guestMode || typeof window === 'undefined') return;

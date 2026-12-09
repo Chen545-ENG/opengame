@@ -96,8 +96,10 @@ function hasMeaningfulStudioDraft(draft: unknown): boolean {
     references?: unknown;
     relight?: unknown;
     videoChoices?: unknown;
+    preferredModel?: unknown;
   };
   if (typeof record.prompt === 'string' && record.prompt.trim().length > 0) return true;
+  if (typeof record.preferredModel === 'string' && record.preferredModel.startsWith('hub:')) return true;
   if (Array.isArray(record.references) && record.references.length > 0) return true;
   if (record.relight && typeof record.relight === 'object' && Object.keys(record.relight).length > 0) return true;
   if (record.videoChoices && typeof record.videoChoices === 'object' && Object.keys(record.videoChoices).length > 0) return true;
