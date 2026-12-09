@@ -3377,6 +3377,49 @@ test('HTTP /motion-api/super-agent uploads, workspace files, file-content, and s
   const missingUploadRes = await req('/motion-api/super-agent/uploads/nonexistent-id');
   assert.equal(missingUploadRes.status, 404);
 
+  // 2b. X-Super-Agent-Chat-Id scopes uploads to one conversation and rejects cross-chat attachment (OPEND-6430)
+  const invalidScopeRes = await req('/motion-api/super-agent/uploads', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain',
+      'X-File-Name': 'bad.txt',
+      'X-Super-Agent-Chat-Id': '../not-a-uuid',
+    },
+    body: 'invalid-scope',
+  });
+  assert.equal(invalidScopeRes.status, 400);
+
+  const chatG1Res = await req('/motion-api/super-agent/chats', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ engine: 'codex' }),
+  });
+  const chatG2Res = await req('/motion-api/super-agent/chats', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ engine: 'codex' }),
+  });
+  const chatG1 = (await chatG1Res.json() as { conversation: { id: string } }).conversation;
+  const chatG2 = (await chatG2Res.json() as { conversation: { id: string } }).conversation;
+  const scopedUploadRes = await req('/motion-api/super-agent/uploads', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain',
+      'X-File-Name': 'g1-scoped.txt',
+      'X-Super-Agent-Chat-Id': chatG1.id,
+    },
+    body: 'belongs to G1',
+  });
+  assert.equal(scopedUploadRes.status, 200);
+  const scopedAttachment = (await scopedUploadRes.json() as { attachment: any }).attachment;
+  const crossChatTurnRes = await req(`/motion-api/super-agent/chats/${chatG2.id}/turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestId: 'req-cross-chat-upload', text: 'Use G1 file', attachments: [scopedAttachment] }),
+  });
+  assert.equal(crossChatTurnRes.status, 409);
+  assert.equal((await crossChatTurnRes.json() as { code?: string }).code, 'ATTACHMENT_CHAT_MISMATCH');
+
   // 3. Index and read files/folders under a registered pre-chat workingDir
   const workDir = path.join(store.directory, 'custom-repo');
   await mkdir(path.join(workDir, 'docs'), { recursive: true });

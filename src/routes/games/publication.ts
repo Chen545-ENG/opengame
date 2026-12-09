@@ -23,6 +23,13 @@ import type { GameWebPublishService } from '../../services/game-web-publish.ts';
 import { auditGameRevision, channelExportOptions, exportGameChannel, resolveReleaseRevision } from '../../services/game-release-tools.ts';
 import { GAME_CDN_ORIGINS } from '../../../shared/game-preview-policy.ts';
 
+/** Prevent browsers and Cloudflare edge caches from storing revocable frozen share assets or errors. */
+const SHARE_NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store',
+  'CDN-Cache-Control': 'no-store',
+  'Cloudflare-CDN-Cache-Control': 'no-store',
+} as const;
+
 export const gameRequestContext: MiddlewareHandler<AuthEnv> = (c, next) =>
   withGameRequestHeaders(c.req.raw.headers, next);
 
@@ -61,7 +68,7 @@ function publicationRouter() {
     }
     if (!(error instanceof CloudError)) throw error;
     if (error.status === 423) c.header('Retry-After', String(error.details?.retryAfterSeconds ?? 3));
-    return c.json(error.toJSON(), error.status as ContentfulStatusCode, { 'Cache-Control': 'no-store' });
+    return c.json(error.toJSON(), error.status as ContentfulStatusCode, SHARE_NO_STORE_HEADERS);
   });
   return router;
 }
@@ -487,7 +494,9 @@ export function publicPreviewRoutes(
   router.use('*', async (c, next) => {
     c.header('Origin-Agent-Cluster', '?1');
     c.header('Content-Security-Policy', "sandbox; default-src 'none'");
-    c.header('Cache-Control', 'no-store');
+    c.header('Cache-Control', SHARE_NO_STORE_HEADERS['Cache-Control']);
+    c.header('CDN-Cache-Control', SHARE_NO_STORE_HEADERS['CDN-Cache-Control']);
+    c.header('Cloudflare-CDN-Cache-Control', SHARE_NO_STORE_HEADERS['Cloudflare-CDN-Cache-Control']);
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('Referrer-Policy', 'no-referrer');
     await next();
@@ -666,7 +675,7 @@ export function publicPreviewRoutes(
       "base-uri 'none'", "form-action 'none'", `frame-ancestors 'self' ${appOrigin}`,
     ].join('; ');
     return new Response(new Uint8Array(data), { headers: {
-      'Content-Type': kind === 'motion' ? getMimeType(name) : gameMimeForPath(name), 'Content-Security-Policy': csp, 'Cache-Control': 'no-store',
+      'Content-Type': kind === 'motion' ? getMimeType(name) : gameMimeForPath(name), 'Content-Security-Policy': csp, ...SHARE_NO_STORE_HEADERS,
       'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer', 'Origin-Agent-Cluster': '?1',
     } });

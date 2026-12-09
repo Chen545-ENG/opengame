@@ -11,7 +11,7 @@ import { assetConversations } from './gateway/asset-chat.ts';
 import { agentRuntimesFor, deploymentMode, isHostAllowed, isLocalDirectEnabled, resolvePublicOrigin } from './gateway/agent-runtimes.ts';
 import type { PilotAccess } from './gateway/cloud/pilot/authorization.ts';
 import { CloudTurnError } from './gateway/cloud/pilot/models.ts';
-import { SUPER_AGENT_API } from './shared/super-agent.ts';
+import { isSuperAgentId, SUPER_AGENT_API } from './shared/super-agent.ts';
 import { renderBridgeInstallPowerShellScript, renderBridgeInstallShellScript, renderStandaloneBridgeScript } from './gateway/agent-bridge-script.ts';
 import { isDirectLoopback, mcpHttpFor } from './gateway/mcp-http.ts';
 import { contentBatchesFor } from './gateway/content-batch.ts';
@@ -1174,6 +1174,10 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
         } catch {
           return json(res, 400, { error: 'A valid X-File-Path header is required' });
         }
+        const rawChatId = String(req.headers['x-super-agent-chat-id'] ?? '').trim();
+        if (rawChatId && !isSuperAgentId(rawChatId)) {
+          return json(res, 400, { error: 'A valid X-Super-Agent-Chat-Id header is required' });
+        }
         const maxUploadBytes = 50 * 1024 * 1024;
         if (Number(req.headers['content-length']) > maxUploadBytes) {
           res.writeHead(413, { 'Content-Type': 'application/json' });
@@ -1187,6 +1191,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse, store =
             buf,
             typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
             filePath,
+            rawChatId || undefined,
           );
           return json(res, 200, { attachment });
         } catch (err) {
