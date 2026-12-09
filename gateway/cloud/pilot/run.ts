@@ -44,6 +44,7 @@ import {
   formatTurnContext,
   pilotPublishInstructions,
   publishTurnAttachment,
+  resolveCloudTurnClarification,
   stripNul,
   turnOptions,
   type PilotContextProject,
@@ -924,8 +925,11 @@ export async function runPilotTurn(
       };
     };
 
+    const publish = publishTurnAttachment(turn);
+    const turnUserMessage = turn.chat.messages.find(item => item.role === 'user' && item.id === turn.turnUserMessageId);
+
     // The turn context lists the active project first, then the conversation's most recently added other projects.
-    const turnContext = async (current: PilotSession): Promise<string> => {
+    const turnContext = async (current: PilotSession, hasCompactedHistory: boolean): Promise<string> => {
       const activeId = current.game?.gameId;
       let activeRecord: ChatProjectRecord | undefined;
       const turnAttachments = chat.messages.find(item => item.role === 'user' && item.id === turn.turnUserMessageId)?.attachments;
@@ -969,11 +973,18 @@ export async function runPilotTurn(
           : Promise.resolve(undefined),
         Promise.all(others.map(record => describeProject(record))),
       ]);
+      const clarification = resolveCloudTurnClarification(turn, {
+        hasActiveOrReferencedProjects: Boolean(activeContext) || listed.length > 0,
+        hasAttachments: Boolean(turnUserMessage?.attachments?.length),
+        hasPublishSelection: Boolean(publish),
+        hasCompactedHistory,
+      });
       return formatTurnContext(
         conversationEntryMode(chat),
         activeContext,
         listed,
         turnOptions(turn),
+        clarification,
       );
     };
 
@@ -993,16 +1004,16 @@ export async function runPilotTurn(
       await sessions.mountAttachments(turn, current, shelfProjectId);
       return handed;
     };
-    const publish = publishTurnAttachment(turn);
     const buildInput = async (current: PilotSession): Promise<{ text: string; attachments: AttachmentRef[] }> => {
       const publishInstructions = await pilotPublishInstructions(publish, current.game, deps.appOrigin, game?.orientation, deps.readPublishRevision);
       const handed = deps.attachments ? await handOver(deps.attachments, current) : undefined;
+      const summary = current.fresh ? await sessions.sessionSummary(turn) : '';
       const text = await buildPilotInput({
         text: input.text,
         attachments: handed?.text,
         publishInstructions,
-        turnContext: await turnContext(current),
-        summary: current.fresh ? await sessions.sessionSummary(turn) : '',
+        turnContext: await turnContext(current, Boolean(summary.trim())),
+        summary,
       });
       return { text, attachments: handed?.attachments ?? [] };
     };
