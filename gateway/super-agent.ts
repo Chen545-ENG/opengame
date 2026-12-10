@@ -420,6 +420,8 @@ interface ActiveSuperAgentChat {
   touchedDesignIds?: Set<string>;
   touchedMotionIds?: Set<string>;
   writtenGameCodeIds?: Set<string>;
+  /** Games whose files were delivered in an earlier turn but could not be validated yet (OPEND-6782). */
+  revalidateGameIds?: Set<string>;
   wroteGameFilesIds?: Set<string>;
   deliveredGameRevisions?: Map<string, string>;
   carriedDraftGameId?: string;
@@ -4297,6 +4299,26 @@ export class SuperAgentConversations {
     }, null, 2)}\n</openmotion-referenced-conversations>`;
   }
 
+  /**
+   * Removes the cards of a game (`game:<id>` and `game:<id>@<revision>`) that `drop` selects, and points the open
+   * artifact at `replacementId` when it showed one of them (OPEND-6782).
+   */
+  private dropGameCards(active: ActiveSuperAgentChat, gameId: string, drop: (item: SuperAgentArtifact) => boolean, replacementId: string | undefined) {
+    const dropped = new Set(active.chat.artifacts
+      .filter(item => (item.id === `game:${gameId}` || item.id.startsWith(`game:${gameId}@`)) && drop(item))
+      .map(item => item.id));
+    if (!dropped.size) return;
+    active.chat.artifacts = active.chat.artifacts.filter(item => !dropped.has(item.id));
+    for (const id of dropped) {
+      active.presentedArtifactIds?.delete(id);
+      active.turnArtifactIds?.delete(id);
+    }
+    if (active.chat.activeArtifactId && dropped.has(active.chat.activeArtifactId)) {
+      if (replacementId) active.chat.activeArtifactId = replacementId;
+      else delete active.chat.activeArtifactId;
+    }
+  }
+
   private upsertTurnArtifact(
     active: ActiveSuperAgentChat,
     artifact: SuperAgentArtifact,
@@ -7645,8 +7667,8 @@ export class SuperAgentConversations {
 
   /**
    * After a completed Pilot turn, compares the game's Shelf files with the last delivery (OPEND-6092). A
-   * playable change marks the game as written this turn, so ending the turn sets it ready and shows the
-   * delivery card through the same path local Agents use.
+   * playable change marks the game as written this turn, so ending the turn validates the delivered revision and,
+   * when it passes, sets the game ready and shows the delivery card through the same path local Agents use.
    */
   private async deliverPilotGame(active: ActiveSuperAgentChat, gameId: string, selection?: SuperAgentResourceAttachment, revision?: string) {
     const result = await checkPilotDelivery({
@@ -7671,6 +7693,15 @@ export class SuperAgentConversations {
     });
     if (result === 'delivered') {
       (active.writtenGameCodeIds ??= new Set()).add(gameId);
+      return;
+    }
+    if (result === 'unchanged') {
+      // Files delivered earlier whose validation could not run yet are checked again at the end of this turn.
+      const game = await gameProjectsFor(this.store.directory).get(gameId).catch(() => null);
+      if (game?.source === 'mine' && (game.status === 'draft' || game.status === 'building') && game.deliveredShelfRevision) {
+        (active.deliveredGameRevisions ??= new Map()).set(gameId, game.deliveredShelfRevision);
+        (active.revalidateGameIds ??= new Set()).add(gameId);
+      }
       return;
     }
     if (result === 'unreadable' || result === 'no-entry') {
@@ -11266,9 +11297,28 @@ export class SuperAgentConversations {
       // Only consider games actually mutated during this turn; read-only lookups must not populate turnArtifactIds or set game_ready_after_turn.
       const candidateGameIds = new Set<string>([
         ...(active.writtenGameCodeIds ?? []),
+        ...(active.revalidateGameIds ?? []),
         ...(active.mutatedGameIds ?? []),
       ]);
-      for (const gameId of candidateGameIds) {
+      // A game duplicated this turn from a game that was not ready replaces it (OPEND-6782). The deepest duplicates
+      // are settled first, and a game that is still not ready while a duplicate made from it (directly or through
+      // further duplicates) is gets no card and loses this turn's unfinished cards.
+      const turnGames = new Map<string, Awaited<ReturnType<typeof games.get>> | null>();
+      for (const gameId of candidateGameIds) turnGames.set(gameId, await games.get(gameId).catch(() => null));
+      const copiedFrom = (gameId: string) => {
+        const card = turnGames.get(gameId);
+        const source = card?.remixOf;
+        const createdThisTurn = Date.parse(card?.createdAt ?? '') >= active.turnStartedAt;
+        return source && source !== gameId && turnGames.has(source) && createdThisTurn ? source : undefined;
+      };
+      const sourcesOf = (gameId: string) => {
+        const sources: string[] = [];
+        for (let source = copiedFrom(gameId); source && !sources.includes(source); source = copiedFrom(source)) sources.push(source);
+        return sources;
+      };
+      const readyGameIds = new Set<string>();
+      let deliveryUnreadable = false;
+      for (const gameId of [...candidateGameIds].sort((a, b) => sourcesOf(b).length - sourcesOf(a).length)) {
         const deliveredRevision = active.deliveredGameRevisions?.get(gameId);
         const latestForGame = [...active.chat.artifacts]
           .reverse()
@@ -11283,17 +11333,32 @@ export class SuperAgentConversations {
         const wroteToDeliveredGame = wroteAnyFiles && latestForGame
           && (latestForGame.buildPhase !== 'building' || latestForGame.presentedAt !== undefined);
         if ((isTimeout || malformedDeepSeekTurn) && !wroteRunnable && !presentedForGameThisTurn && !wroteToDeliveredGame) continue;
-        let game = await games.get(gameId).catch(() => null);
+        let game = turnGames.get(gameId);
         if (!game) continue;
-        // Gate auto-promotion from `draft`/`building` -> `ready` across ALL engines (Codex, Claude, DeepSeek, timeouts):
-        // require passing server-side validation and reject unmodified starter kits, while preserving games that are
-        // already `ready`/`published` (including Fast Path built-in template remixes or explicit set_status("ready")).
-        if (game.source === 'mine' && (game.status === 'building' || game.status === 'draft') && (wroteRunnable || presentedForGameThisTurn || wroteToDeliveredGame)) {
-          const validation = await games.validate(gameId).catch(() => null);
-          const isUnmodifiedStarter = Boolean(validation?.warnings?.some(warning => warning.includes('still equals the starter kit')))
-            || await games.isUntouchedDraft(gameId).catch(() => false);
-          if (!validation?.passed || isUnmodifiedStarter) continue;
-          game = await games.status(gameId, 'ready').catch(() => game);
+        const notReady = game.source === 'mine' && (game.status === 'building' || game.status === 'draft');
+        const replacement = notReady ? [...readyGameIds].find(id => sourcesOf(id).includes(gameId)) : undefined;
+        if (replacement) {
+          const replacementCard = [...active.chat.artifacts].reverse()
+            .find(item => item.kind === 'game-project' && item.projectId === replacement);
+          this.dropGameCards(active, gameId, item => (item.buildPhase === 'building' || item.buildPhase === 'playable_preview')
+            && (item.presentedAt === undefined || Boolean(active.turnArtifactIds?.has(item.id) || active.presentedArtifactIds?.has(item.id))),
+          replacementCard?.id);
+          continue;
+        }
+        // Gate auto-promotion from `draft`/`building` -> `ready` across ALL engines (Codex, Claude, DeepSeek, Pilot,
+        // timeouts): require passing server-side validation of the delivered files and reject unmodified starter kits,
+        // while preserving games that are already `ready`/`published` (including Fast Path built-in template remixes
+        // or explicit set_status("ready")).
+        const revalidate = Boolean(active.revalidateGameIds?.has(gameId));
+        if (notReady && (wroteRunnable || revalidate || presentedForGameThisTurn || wroteToDeliveredGame)) {
+          const current = game;
+          game = await games.promoteIfValid(gameId, deliveredRevision).catch(error => {
+            // The files could not be read: the game stays unready, and the next completed turn checks it again.
+            console.warn('[super-agent] Could not validate the delivered game', { gameId, error: (error as Error)?.message });
+            deliveryUnreadable = true;
+            return current;
+          });
+          if (game.status !== 'ready' && game.status !== 'published') continue;
         }
         const pinnedRevision = deliveredRevision ?? (
           game.source === 'mine' && game.shelfProjectId
@@ -11304,6 +11369,7 @@ export class SuperAgentConversations {
         const existing = active.chat.artifacts.find(item => item.id === artifactId);
         const alreadyPresentedThisTurn = Boolean(active.presentedArtifactIds?.has(artifactId));
         const isReady = game.status === 'ready' || game.status === 'published';
+        if (isReady) readyGameIds.add(gameId);
         const updatedThisTurn = Boolean(active.turnArtifactIds?.has(artifactId));
         if (isReady && (wroteRunnable || wroteAnyFiles || presentedForGameThisTurn || updatedThisTurn)) {
           gameReadyAfterTurn = true;
@@ -11320,6 +11386,7 @@ export class SuperAgentConversations {
           ...(pinnedRevision ? { shelfRevision: pinnedRevision } : {}),
         }).catch(() => null);
         if (artifact) {
+          this.dropGameCards(active, gameId, item => item.id !== artifact.id && item.buildPhase === 'building' && item.presentedAt === undefined, artifact.id);
           if (pinnedRevision) {
             // Drop any mutable unversioned `game:<id>` card created earlier in this turn (e.g. a
             // building stage placeholder) so this turn resolves to a single pinned revision card.
@@ -11350,6 +11417,14 @@ export class SuperAgentConversations {
           }
           gameReadyAfterTurn = true;
         }
+      }
+      // Only Pilot turns check delivered files again next turn, and the notice is shown once per turn.
+      const unreadableShown = active.chat.messages.some(message => message.text === PILOT_DELIVERY_NOTICES.unreadable
+        && (message.createdAt ?? 0) >= active.turnStartedAt);
+      if (deliveryUnreadable && active.runtimeId === 'pilot' && !unreadableShown) {
+        active.chat.messages.push({
+          id: randomUUID(), role: 'assistant', text: PILOT_DELIVERY_NOTICES.unreadable, createdAt: Date.now(), status: 'completed',
+        });
       }
     }
     if (!gameReadyAfterTurn && active.turnArtifactIds?.size && active.mutatedGameIds?.size) {
