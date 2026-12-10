@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GameGalleryPage, GameHeroCover } from '../../../../shared/game-gallery';
+import { DEFAULT_READ_TIMEOUT_MS, retryOnTimeout, runWithRequestTimeout } from '../requestTimeout';
 import { motionApi } from '../useWorkspace';
 import { communityGames } from './gameCatalog';
 
@@ -19,7 +20,14 @@ export function useGameGallery(enabled: boolean, category: string, query: string
     session.busy = true;
     setState(s => ({ ...s, pending: true, error: false }));
     try {
-      const result = await motionApi<GameGalleryPage>(`/games?${key}&offset=${offset}`, { signal: session.controller.signal });
+      const result = await retryOnTimeout(
+        () => runWithRequestTimeout(
+          signal => motionApi<GameGalleryPage>(`/games?${key}&offset=${offset}`, { signal }),
+          DEFAULT_READ_TIMEOUT_MS,
+          session.controller.signal,
+        ),
+        { retries: 1, signal: session.controller.signal },
+      );
       if (session.controller.signal.aborted) return;
       // A release may change between scrolls. Restart from its first page rather than mixing offsets.
       if (offset > 0 && session.page.publicationId !== result.publicationId) {

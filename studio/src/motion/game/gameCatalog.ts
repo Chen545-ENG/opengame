@@ -6,6 +6,7 @@ import { readSwrCache, writeSwrCache } from '../swrCache';
 import { apiUrl } from '../../../../shared/api-paths';
 import { compareGameCatalogOrder, gameGenreLabels, gameGenres, gameSettings, gameStyles, isListedGameTemplate, type GameBrief, type GameCard, type GameCatalog, type GameCreated, type GameCustomization, type GameGenre, type GameRemixOptions, type GameSetting, type GameStyle, type GameTrailer, type GameHandoff } from '../../../../shared/game-contract';
 import { buildCommunityGameCard, COMMUNITY_GAME_BRIEFS, COMMUNITY_MORE_GAMES, CURATED_COMMUNITY_SHOWCASE, formatCommunityRemixPrompt, type CommunityShowcaseEntry } from '../../../../shared/community-games';
+import { DEFAULT_READ_TIMEOUT_MS, retryOnTimeout, runWithRequestTimeout } from '../requestTimeout';
 import { motionApi } from '../useWorkspace';
 import { readV2ShareReferral } from '../trackingV2';
 import { injectGameAudioBridgeText } from './gameAudioPref';
@@ -853,7 +854,13 @@ export const gameApi = {
     }
     const path = localeKey ? `/games?locale=${encodeURIComponent(localeKey)}` : '/games';
     const run = (async () => {
-      const catalog = await motionApi<GameCatalog>(path);
+      const catalog = await retryOnTimeout(
+        () => runWithRequestTimeout(
+          signal => motionApi<GameCatalog>(path, { signal }),
+          DEFAULT_READ_TIMEOUT_MS,
+        ),
+        { retries: 1 },
+      );
       return { ...catalog, games: catalog.games.filter(game => game.source !== 'template' || isListedGameTemplate(game.id)) };
     })();
     if (cloud) return run;
