@@ -1,3 +1,4 @@
+import { trackingContextForRequest } from '../utils/trackingContextFetch';
 import { subscribePrivateSwrIdentity } from './swrCache';
 import { getCachedCloudDisklessMode } from '../utils/cloudRuntime';
 import { apiUrl } from '../../../shared/api-paths';
@@ -57,12 +58,6 @@ function ensureGatewayInvalidationListener(): void {
   subscribePrivateSwrIdentity(invalidateGatewayCache);
 }
 
-function currentTrackingContext(): string | undefined {
-  if (typeof window === 'undefined') return undefined;
-  const value = new URLSearchParams(window.location.search).get('tracking_context');
-  return value && /^[0-9a-f-]{36}$/i.test(value) ? value : undefined;
-}
-
 export async function gatewayRequest<T>(
   path: string,
   method = 'GET',
@@ -72,13 +67,14 @@ export async function gatewayRequest<T>(
   const upperMethod = method.toUpperCase();
   const isRead = upperMethod === 'GET' || upperMethod === 'HEAD';
   if (!isRead) invalidateGatewayCache();
-  const trackingContext = currentTrackingContext();
+  const endpoint = apiUrl(path);
+  const trackingContext = trackingContextForRequest(endpoint);
   const headers: Record<string, string> = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (trackingContext) headers['X-Tracking-Context'] = trackingContext;
   const timeoutMs = options?.timeoutMs ?? (isRead ? DEFAULT_READ_TIMEOUT_MS : 0);
   const executeFetch = async (signal?: AbortSignal) => {
-    const response = await fetch(apiUrl(path), {
+    const response = await fetch(endpoint, {
       method,
       headers: Object.keys(headers).length ? headers : undefined,
       body: body === undefined ? undefined : JSON.stringify(body),
