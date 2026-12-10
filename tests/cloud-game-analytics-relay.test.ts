@@ -368,3 +368,79 @@ test('publicPreviewRoutes emits CDN no-store headers on frozen share HTML, stati
   assert.equal(stoppedRes.headers.get('cdn-cache-control'), 'no-store');
   assert.equal(stoppedRes.headers.get('cloudflare-cdn-cache-control'), 'no-store');
 });
+
+test('publicPreviewRoutes renders friendly unavailable HTML page instead of raw JSON when a game share is disabled (OPEND-6686)', async () => {
+  const slug = '33333333-3333-4333-8333-333333333333';
+  const shareOrigin = 'https://play.open-design.app';
+  let published = true;
+
+  const stubService = {
+    origin: shareOrigin,
+    async readShare(requestedSlug: string, name: string) {
+      if (!published || requestedSlug !== slug) {
+        const { CloudError } = await import('../src/contracts/errors.ts');
+        throw new CloudError('NOT_FOUND', 'Game share was not found.');
+      }
+      if (name === 'game.js') return Buffer.from('console.log("ok");');
+      return Buffer.from('<!doctype html><html><body>playable-game</body></html>');
+    },
+  };
+
+  const app = new Hono().route('/share/game', publicPreviewRoutes('game', stubService, 'https://apps.open-design.ai'));
+
+  // Active share still plays normally.
+  const activeRes = await app.request(`${shareOrigin}/share/game/${slug}/index.html`, {
+    headers: { Accept: 'text/html,application/xhtml+xml' },
+  });
+  assert.equal(activeRes.status, 200);
+  assert.match(await activeRes.text(), /playable-game/);
+
+  // Author disables link access -> visitor opening old link sees friendly HTML, never raw JSON.
+  published = false;
+  for (const target of [
+    `${shareOrigin}/share/game/${slug}/index.html`,
+    `${shareOrigin}/share/game/${slug}`,
+  ]) {
+    const zhRes = await app.request(target, {
+      headers: {
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Sec-Fetch-Dest': 'document',
+      },
+    });
+    assert.equal(zhRes.status, 404, target);
+    assert.match(zhRes.headers.get('content-type') ?? '', /^text\/html/i);
+    assert.equal(zhRes.headers.get('cache-control'), 'no-store');
+    assert.equal(zhRes.headers.get('cdn-cache-control'), 'no-store');
+    assert.equal(zhRes.headers.get('content-security-policy'), "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+    const zhBody = await zhRes.text();
+    assert.match(zhBody, /游戏链接不可用/);
+    assert.doesNotMatch(zhBody, /Game share was not found|"code":"NOT_FOUND"|playable-game/);
+  }
+
+  const enRes = await app.request(`${shareOrigin}/share/game/${slug}/index.html`, {
+    headers: { Accept: 'text/html', 'Accept-Language': 'en-US,en;q=0.9,zh-CN;q=0.8' },
+  });
+  assert.equal(enRes.status, 404);
+  assert.match(await enRes.text(), /This game link is unavailable/);
+
+  // Explicit JSON API callers, lower-weighted HTML, q=0 HTML, and non-HTML subresources still receive 404 JSON.
+  for (const accept of [
+    'application/json',
+    'application/json, text/html;q=0.8',
+    'text/html;q=0, */*;q=0.5',
+    'text/html;q=0',
+  ]) {
+    const jsonRes = await app.request(`${shareOrigin}/share/game/${slug}/index.html`, {
+      headers: { Accept: accept },
+    });
+    assert.equal(jsonRes.status, 404, accept);
+    assert.match(jsonRes.headers.get('content-type') ?? '', /^application\/json/i, accept);
+  }
+
+  const assetRes = await app.request(`${shareOrigin}/share/game/${slug}/game.js`, {
+    headers: { Accept: '*/*' },
+  });
+  assert.equal(assetRes.status, 404);
+  assert.match(assetRes.headers.get('content-type') ?? '', /^application\/json/i);
+});

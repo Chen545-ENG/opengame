@@ -30,6 +30,172 @@ const SHARE_NO_STORE_HEADERS = {
   'Cloudflare-CDN-Cache-Control': 'no-store',
 } as const;
 
+function parseQualityHeader(header: string): Array<{ value: string; q: number; index: number }> {
+  return header
+    .split(',')
+    .map((entry, index) => {
+      const [rawValue, ...params] = entry.split(';').map(part => part.trim()).filter(Boolean);
+      const value = (rawValue ?? '').toLowerCase();
+      let q = 1;
+      for (const param of params) {
+        const match = /^q\s*=\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/i.exec(param);
+        if (match) {
+          const parsed = Number(match[1]);
+          if (Number.isFinite(parsed)) q = Math.max(0, Math.min(1, parsed));
+          break;
+        }
+      }
+      return { value, q, index };
+    })
+    .filter(item => item.value.length > 0)
+    .sort((a, b) => (b.q - a.q) || (a.index - b.index));
+}
+
+function wantsUnavailableShareHtml(accept: string | undefined, secFetchDest: string | undefined): boolean {
+  if (secFetchDest === 'document') return true;
+  if (!accept || !accept.trim()) return true;
+  const ranges = parseQualityHeader(accept);
+  if (!ranges.length) return true;
+  const bestFor = (target: 'text/html' | 'application/xhtml+xml' | 'application/json') => {
+    const [targetType] = target.split('/');
+    let matched: { q: number; specificity: number; index: number } | undefined;
+    for (const range of ranges) {
+      let specificity = -1;
+      if (range.value === target) specificity = 2;
+      else if (range.value === `${targetType}/*`) specificity = 1;
+      else if (range.value === '*/*') specificity = 0;
+      if (specificity < 0) continue;
+      if (
+        !matched
+        || specificity > matched.specificity
+        || (specificity === matched.specificity && (range.q > matched.q || (range.q === matched.q && range.index < matched.index)))
+      ) {
+        matched = { q: range.q, specificity, index: range.index };
+      }
+    }
+    return matched?.q ?? 0;
+  };
+  const explicitXhtmlQ = ranges.find(range => range.value === 'application/xhtml+xml')?.q ?? 0;
+  const htmlQ = Math.max(bestFor('text/html'), explicitXhtmlQ);
+  const jsonQ = bestFor('application/json');
+  if (htmlQ <= 0 && jsonQ <= 0) return false;
+  return htmlQ >= jsonQ;
+}
+
+function prefersChineseLanguage(acceptLanguage: string | undefined): boolean {
+  if (!acceptLanguage || !acceptLanguage.trim()) return false;
+  for (const item of parseQualityHeader(acceptLanguage)) {
+    if (item.q <= 0) continue;
+    const primary = item.value.split('-')[0];
+    if (primary === 'zh') return true;
+    if (primary === 'en') return false;
+  }
+  return false;
+}
+
+function buildUnavailableShareHtml(kind: 'game' | 'motion', acceptLanguage: string | undefined): string {
+  const isZh = prefersChineseLanguage(acceptLanguage);
+  const lang = isZh ? 'zh-CN' : 'en';
+  const title = kind === 'game'
+    ? (isZh ? '游戏链接不可用' : 'Game Link Unavailable')
+    : (isZh ? '分享链接不可用' : 'Share Link Unavailable');
+  const heading = kind === 'game'
+    ? (isZh ? '游戏链接不可用' : 'This game link is unavailable')
+    : (isZh ? '分享链接不可用' : 'This share link is unavailable');
+  const description = kind === 'game'
+    ? (isZh
+      ? '该游戏的公开分享已被关闭，或此链接已失效。如需继续试玩，请联系作者获取新的分享链接。'
+      : 'This shared game link has been turned off or is no longer available. Ask the creator for an updated link to play.')
+    : (isZh
+      ? '该作品的公开分享已被关闭，或此链接已失效。'
+      : 'This shared link has been turned off or is no longer available.');
+  return `<!doctype html>
+<html lang="${lang}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>${title}</title>
+  <style>
+    :root { color-scheme: dark light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: #0d0f14;
+      color: #f4f6fb;
+    }
+    @media (prefers-color-scheme: light) {
+      body { background: #f5f6f8; color: #14171f; }
+      .card { background: #ffffff; border-color: rgba(20, 23, 31, 0.1); box-shadow: 0 12px 36px rgba(20, 23, 31, 0.08); }
+      .desc { color: #525b6c; }
+      .badge { background: rgba(20, 23, 31, 0.06); color: #525b6c; }
+    }
+    .card {
+      width: min(440px, 100%);
+      padding: 32px 28px;
+      border-radius: 18px;
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+      text-align: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      margin-bottom: 18px;
+      background: rgba(255, 255, 255, 0.07);
+      color: #9aa4b8;
+      font-size: 22px;
+      font-weight: 600;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 20px;
+      line-height: 1.35;
+      font-weight: 600;
+    }
+    .desc {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.65;
+      color: #a3adbf;
+    }
+  </style>
+</head>
+<body>
+  <main class="card" role="main">
+    <div class="badge" aria-hidden="true">!</div>
+    <h1>${heading}</h1>
+    <p class="desc">${description}</p>
+  </main>
+</body>
+</html>`;
+}
+
+function unavailableShareResponse(kind: 'game' | 'motion', acceptLanguage: string | undefined): Response {
+  return new Response(buildUnavailableShareHtml(kind, acceptLanguage), {
+    status: 404,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+      ...SHARE_NO_STORE_HEADERS,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Origin-Agent-Cluster': '?1',
+      Vary: 'Accept, Accept-Language',
+    },
+  });
+}
+
 export const gameRequestContext: MiddlewareHandler<AuthEnv> = (c, next) =>
   withGameRequestHeaders(c.req.raw.headers, next);
 
@@ -645,6 +811,23 @@ export function publicPreviewRoutes(
     );
   });
 
+  router.get('/:slug', async c => {
+    const slug = c.req.param('slug');
+    try {
+      await service.readShare(slug, 'index.html');
+    } catch (error) {
+      if (
+        error instanceof CloudError
+        && error.code === 'NOT_FOUND'
+        && wantsUnavailableShareHtml(c.req.header('accept'), c.req.header('sec-fetch-dest'))
+      ) {
+        return unavailableShareResponse(kind, c.req.header('accept-language'));
+      }
+      throw error;
+    }
+    return c.redirect(`/share/${kind}/${encodeURIComponent(slug)}/index.html`, 302);
+  });
+
   router.get('/:slug/*', async c => {
     const slug = c.req.param('slug');
     const prefix = '/share/' + kind + '/' + slug + '/';
@@ -655,7 +838,20 @@ export function publicPreviewRoutes(
       !part || part.startsWith('.') || /[\\:\x00-\x1f]/.test(part),
     )) throw new CloudError('INVALID_PATH', 'Invalid Motion preview path.');
     const name = kind === 'motion' ? relative || 'index.html' : normalizeGamePlayAssetPath(relative);
-    let data = await service.readShare(slug, name);
+    let data: Buffer;
+    try {
+      data = await service.readShare(slug, name);
+    } catch (error) {
+      if (
+        name === 'index.html'
+        && error instanceof CloudError
+        && error.code === 'NOT_FOUND'
+        && wantsUnavailableShareHtml(c.req.header('accept'), c.req.header('sec-fetch-dest'))
+      ) {
+        return unavailableShareResponse(kind, c.req.header('accept-language'));
+      }
+      throw error;
+    }
     const assets = service.origin + prefix;
     if (name === 'index.html' && options?.cloudTracking?.isEnabled() && typeof service.getShareTrackingMeta === 'function') {
       let meta: { workId: string; ownerId: string } | null = null;
