@@ -69,8 +69,12 @@ it('confirms the server session, restores the draft, and never invokes a saved s
   armGuestStudioAutoSubmit('image/fixture');
   await render({ onCompleted, onAuthSuccess, onBeforeAuthRedirect, pendingRedirectDraft: { action: 'create_game', instruction: 'Draft game' } });
   expect(hasPendingGuestStudioAutoSubmit('image/fixture')).toBe(false);
-  expect(host.textContent).toContain('GitHub (opens hosted sign-in)');
-  expect(host.textContent).toContain('Apple (opens hosted sign-in)');
+  for (const provider of ['GitHub', 'Apple']) {
+    const button = host.querySelector(`[data-auth-provider="${provider.toLowerCase()}"]`);
+    expect(button?.textContent).toBe(`Continue with ${provider}`);
+    expect(button?.getAttribute('aria-description')).toContain('opens hosted sign-in');
+  }
+  expect(host.textContent).toContain("After signing in you'll return to the page you came from.");
   await fill('email', 'fixture@example.test');
   await submit();
   await fill('password', 'fixture-password');
@@ -247,6 +251,24 @@ it('keeps challenge-gated email sign-in on the hosted page', async () => {
     await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === 'Continue on OpenDesign')!.click(); });
     expect(assign).toHaveBeenCalledOnce();
     expect(fetcher.mock.calls.some(([url]) => url.endsWith('/start'))).toBe(false);
+  } finally {
+    assign.mockRestore();
+  }
+});
+
+it('orders only configured providers as on hosted login and preserves Google hosted fallback', async () => {
+  fetcher.mockImplementation(async (url: string) => url.endsWith('/begin')
+    ? Response.json({ ...defaultBegin, providers: ['github', 'email', 'google'] })
+    : new Response(null, { status: 204 }));
+  const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+  try {
+    await render();
+    const providers = [...host.querySelectorAll<HTMLButtonElement>('[data-auth-provider]')];
+    expect(providers.map(button => button.dataset.authProvider)).toEqual(['google', 'github']);
+    expect(providers[0].textContent).toBe('Continue with Google');
+    expect(providers[0].getAttribute('aria-description')).toContain('opens hosted sign-in');
+    await act(async () => { providers[0].click(); });
+    expect(assign).toHaveBeenCalledOnce();
   } finally {
     assign.mockRestore();
   }
