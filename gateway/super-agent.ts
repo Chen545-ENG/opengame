@@ -15,7 +15,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { pluginRoot } from '../hyperframes.ts';
 import { redactDiagnostic } from '../scripts/diagnostic-redaction.mjs';
 import { zip } from '../scripts/zip.mjs';
-import { DesignError, designProjectsFor, designScenarioToV2WorkType } from '../design-projects.ts';
+import { DesignError, designProjectsFor, designScenarioToV2WorkType, hasPersistedDesignEntry, isAuthoredDesignProject } from '../design-projects.ts';
 import { GameError, gameProjectsFor } from '../game-projects.ts';
 import type { Phase1Service } from '../phase1.ts';
 import { assetMediaUrl, assetReadToolResult, assetVersion, type AssetReadResult, type AssetVersion, type LibraryAsset } from '../shared/asset-library.ts';
@@ -260,6 +260,7 @@ import {
   type PilotTurnOutcome,
 } from './cloud/pilot/run.ts';
 import { checkPilotDelivery, PILOT_DELIVERY_NOTICES } from './cloud/pilot/delivery.ts';
+import { extractPilotMediaGenerationEvents, isPilotBuiltinMediaTool, type PilotMediaBoundProject } from './cloud/pilot/media-tracking.ts';
 import { chatProjectStoreFor } from './chat-project-bindings.ts';
 import { gameShelf } from './cloud/shelf/client.ts';
 import { libraryAccessFor } from './cloud/shelf/library-index.ts';
@@ -486,6 +487,7 @@ interface ActiveSuperAgentChat {
   v2IsWorkUsableBeforeTurn?: boolean;
   v2TraceId?: string;
   v2Actor?: CloudTrackingBridgeActor;
+  v2EmittedGenerationCallIds?: Set<string>;
   /** Resolved interaction track (`direct` vs `creative-align`) for this turn. */
   interactionTrack?: SuperAgentInteractionTrack;
   /** Whether this turn's client supports rendering an interactive Choice Card. */
@@ -5947,6 +5949,7 @@ export class SuperAgentConversations {
       active.deliveredDesignIds = new Set();
       active.mutatedDesignIds = new Set();
       active.touchedMotionIds = new Set();
+      active.v2EmittedGenerationCallIds = new Set();
       this.syncProjectDir(chat);
       chat.interactionTrack = resolvedTrack.interactionTrack;
       chat.supportsChoiceCard = resolvedTrack.supportsChoiceCard;
@@ -8222,24 +8225,51 @@ export class SuperAgentConversations {
         const version = recorded?.version ?? null;
         if (shown && !version) continue;
         const detail = recorded?.project ?? await designs.get(project.projectId);
-        await this.presentChatArtifact(active, await this.resolvePresentedArtifact({ kind: 'design-project', projectId: project.projectId }), false);
+        const presented = await this.presentChatArtifact(
+          active,
+          await this.resolvePresentedArtifact({ kind: 'design-project', projectId: project.projectId }),
+          false,
+        );
         (active.touchedDesignIds ??= new Set()).add(project.projectId);
-        (active.deliveredDesignIds ??= new Set()).add(project.projectId);
         if (version) {
           (active.mutatedDesignIds ??= new Set()).add(project.projectId);
-        } else if (bridge && deliveryActor) {
-          const revisionKey = detail.versionId || detail.revision || 'delivered';
-          void Promise.resolve(bridge.hooks.onWorkUsableReached(deliveryActor, {
-            workId: project.projectId,
-            workType: designScenarioToV2WorkType(detail.scenario),
-            studio: 'design',
-            dedupKey: `design:${revisionKey}`.slice(0, 200),
-            verification: 'preview_verified',
-            hasManualEdit: false,
-            chatId: active.chat.id,
-            ...(turnId ? { turnId } : {}),
-            workCreatedAt: Number.isFinite(detail.createdAt) ? new Date(detail.createdAt) : null,
-          })).catch(() => {});
+        }
+
+        // Emit `work_usable_reached(verification="preview_verified")` only after all 3 server-verified gates pass:
+        // (1) real non-empty authored/template entry file persisted in snapshot (never an unedited blank starter stub),
+        // (2) previewable artifact resolved and not failed by headless visual verify for this revision,
+        // (3) artifact card delivered into the conversation stream.
+        const hasAuthoredContent = isAuthoredDesignProject({
+          source: detail.source,
+          versionLabel: detail.versionLabel,
+          hasNewVersion: Boolean(version),
+        });
+        const hasPersistedEntry = hasAuthoredContent && hasPersistedDesignEntry(detail);
+        const hasPreviewableCard = Boolean(presented?.url || detail.previewUrl)
+          && active.chat.artifacts.some(item => item.kind === 'design-project' && item.projectId === project.projectId);
+        let verificationBlocked = false;
+        if (hasPersistedEntry && hasPreviewableCard && detail.revision) {
+          const verifyStatus = await designs.getVisualVerificationStatus(project.projectId, detail.revision).catch(() => null);
+          if (verifyStatus?.status === 'failed') {
+            verificationBlocked = true;
+          }
+        }
+        if (hasPersistedEntry && hasPreviewableCard && !verificationBlocked) {
+          (active.deliveredDesignIds ??= new Set()).add(project.projectId);
+          if (bridge && deliveryActor) {
+            const revisionKey = detail.revision || detail.versionId || 'delivered';
+            void Promise.resolve(bridge.hooks.onWorkUsableReached(deliveryActor, {
+              workId: project.projectId,
+              workType: designScenarioToV2WorkType(detail.scenario),
+              studio: 'design',
+              dedupKey: `design:${revisionKey}`.slice(0, 200),
+              verification: 'preview_verified',
+              hasManualEdit: false,
+              chatId: active.chat.id,
+              ...(turnId ? { turnId } : {}),
+              workCreatedAt: Number.isFinite(detail.createdAt) ? new Date(detail.createdAt) : null,
+            })).catch(() => {});
+          }
         }
       } catch (error) {
         console.warn('[super-agent] Pilot design delivery failed', { projectId: project.projectId, error: (error as Error)?.message });
@@ -8625,6 +8655,62 @@ export class SuperAgentConversations {
           createdAt: existingMsg?.createdAt ?? startedAt,
           toolEvent,
         }, true);
+        if (
+          isPilotBuiltinMediaTool(ev.tool) &&
+          (active.runtimeId === PILOT_RUNTIME_ID || active.chat.runtimeId === PILOT_RUNTIME_ID)
+        ) {
+          const mediaBridge = getCloudTrackingBridge(this.store.directory);
+          const mediaActor = active.v2Actor ?? mediaBridge?.actor;
+          if (mediaBridge?.hooks.onGenerationFinished && mediaActor) {
+            const rawBound = await chatProjectStoreFor(this.store.directory).list(active.chat.id).catch(() => []);
+            const designs = designProjectsFor(this.store.directory);
+            const boundProjects: PilotMediaBoundProject[] = await Promise.all(
+              rawBound.map(async (project) => {
+                let scenario: string | null | undefined;
+                if (project.studio === 'design') {
+                  const existingArt = active.chat.artifacts.find(
+                    a => a.kind === 'design-project' && a.projectId === project.projectId && a.scenario,
+                  );
+                  scenario = existingArt?.scenario
+                    ?? (await designs.get(project.projectId).then(d => d.scenario).catch(() => undefined));
+                }
+                return {
+                  projectId: project.projectId,
+                  studio: project.studio,
+                  access: project.access,
+                  ...(scenario ? { scenario } : {}),
+                };
+              }),
+            );
+            const mediaTurnId =
+              active.v2TurnId ||
+              (active.pilotRequestId ? canonicalV2TurnId(active.pilotRequestId) : undefined) ||
+              active.turnUserMessageId;
+            const genEvents = extractPilotMediaGenerationEvents({
+              callId: ev.callId,
+              tool: ev.tool,
+              args: toolArgs,
+              output: ev.output,
+              ok: ev.ok,
+              summary,
+              durationMs: ev.durationMs ?? Math.max(0, finishedAt - startedAt),
+              chatId: active.chat.id,
+              ...(mediaTurnId ? { turnId: mediaTurnId } : {}),
+              traceId: active.v2TraceId ?? mediaTurnId ?? mediaActor.traceId ?? undefined,
+              boundProjects,
+              activeArtifacts: active.chat.artifacts,
+              touchedGameIds: active.touchedGameIds,
+              touchedMotionIds: active.touchedMotionIds,
+              touchedDesignIds: active.touchedDesignIds,
+            });
+            const emittedIds = (active.v2EmittedGenerationCallIds ??= new Set());
+            for (const genEvent of genEvents) {
+              if (emittedIds.has(genEvent.generationId)) continue;
+              emittedIds.add(genEvent.generationId);
+              void Promise.resolve(mediaBridge.hooks.onGenerationFinished(mediaActor, genEvent)).catch(() => {});
+            }
+          }
+        }
       } else if (ev.type === 'artifact.upsert' && ev.artifact?.kind && ALLOWED_ARTIFACT_KINDS.has(ev.artifact.kind)) {
         const now = Date.now();
         const validatedUrl = ev.artifact.kind === 'web'
@@ -12187,6 +12273,11 @@ export class SuperAgentConversations {
       const latestMotionId = [...(active.touchedMotionIds ?? [])].at(-1);
       const latestDesignId = [...(active.touchedDesignIds ?? [])].at(-1);
       const latestArtifact = [...active.chat.artifacts].reverse().find(a => a.kind === 'game-project' || a.kind === 'motion-project' || a.kind === 'design-project');
+      const latestDesignArtifact = latestDesignId
+        ? [...active.chat.artifacts].reverse().find(a => a.kind === 'design-project' && a.projectId === latestDesignId)
+        : latestArtifact?.kind === 'design-project'
+          ? latestArtifact
+          : undefined;
       const workId = latestGameId ?? latestMotionId ?? latestDesignId ?? latestArtifact?.projectId;
       const matchingDesignArtifact = latestDesignId
         ? [...active.chat.artifacts].reverse().find(a => a.kind === 'design-project' && a.projectId === latestDesignId)
@@ -12230,23 +12321,16 @@ export class SuperAgentConversations {
       const isWorkModified =
         turnChangedFileCount > 0 ||
         (active.mutatedGameIds?.size ?? 0) > 0 ||
+        (active.mutatedDesignIds?.size ?? 0) > 0 ||
         (active.writtenGameCodeIds?.size ?? 0) > 0 ||
         (active.wroteGameFilesIds?.size ?? 0) > 0 ||
         (active.mutatedDesignIds?.size ?? 0) > 0;
       const isWorkUsableBeforeTurn = Boolean(active.v2IsWorkUsableBeforeTurn);
-      const designReadyAfterTurn =
+      const isUsableAfterTurn = Boolean(
+        gameReadyAfterTurn ||
         (active.deliveredDesignIds?.size ?? 0) > 0 ||
-        Boolean(
-          active.turnArtifactIds?.size &&
-            active.touchedDesignIds?.size &&
-            active.chat.artifacts.some(
-              item =>
-                active.turnArtifactIds!.has(item.id) &&
-                item.kind === 'design-project' &&
-                Boolean(item.projectId && active.touchedDesignIds!.has(item.projectId)),
-            ),
-        );
-      const isUsableAfterTurn = Boolean(gameReadyAfterTurn || designReadyAfterTurn || isWorkUsableBeforeTurn);
+        isWorkUsableBeforeTurn,
+      );
 
       const v2Outcome =
         turnOutcome === 'completed' ? 'success' : turnOutcome === 'cancelled' ? 'cancelled' : 'failure';

@@ -1053,13 +1053,10 @@ describe('cloud bridge multi-replica HTTP & session coordination (OPEND-6159)', 
       assert.equal(designCreated[1]?.event.workId, duplicatedDeck.id);
       assert.equal(designCreated[2]?.event.createMode, 'import');
 
+      // Design work_usable_reached is emitted only after all 3 server-verified gates pass in
+      // deliverPilotDesigns() / DesignProjects.verify(), never prematurely in recordAgentChange().
       const designUsable = usableEvents.filter((e) => e.event.studio === 'design');
-      assert.equal(designUsable.length, 1);
-      assert.equal(designUsable[0]?.event.workId, createdDeck.id);
-      assert.equal(designUsable[0]?.event.workType, 'ppt');
-      assert.equal(designUsable[0]?.event.verification, 'preview_verified');
-      assert.equal(designUsable[0]?.event.chatId, 'chat_pilot_1');
-      assert.equal(designUsable[0]?.event.turnId, 'turn_pilot_1');
+      assert.equal(designUsable.length, 0);
 
       const gameUsable = usableEvents.filter((e) => e.event.studio === 'game');
       assert.equal(gameUsable.length, 1);

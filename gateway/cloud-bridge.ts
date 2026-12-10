@@ -203,11 +203,23 @@ export type CloudBridge = {
    * Runs one game tool against the Shelf revision Pilot committed. Throws an Error with numeric `status` (and
    * optional string `code`) on failure.
    */
-  callGameTool(claims: PilotTurnClaims, call: CloudGameToolCall): Promise<unknown>;
+  callGameTool(
+    claims: PilotTurnClaims,
+    call: CloudGameToolCall,
+    trackingActor?: CloudTrackingBridgeActor,
+  ): Promise<unknown>;
   /** Creates or copies a game for the turn's conversation and mounts it into its Pilot session (OPEND-6489). */
-  createGame(claims: PilotTurnClaims, call: CloudGameCreateCall): Promise<CloudGameCreated>;
+  createGame(
+    claims: PilotTurnClaims,
+    call: CloudGameCreateCall,
+    trackingActor?: CloudTrackingBridgeActor,
+  ): Promise<CloudGameCreated>;
   /** Creates a design project for the turn's conversation and mounts it into its Pilot session (OPEND-6489). */
-  createDesign(claims: PilotTurnClaims, call: CloudDesignCreateCall): Promise<CloudDesignCreated>;
+  createDesign(
+    claims: PilotTurnClaims,
+    call: CloudDesignCreateCall,
+    trackingActor?: CloudTrackingBridgeActor,
+  ): Promise<CloudDesignCreated>;
   /** Lists the games mounted in this Pilot conversation. */
   listGames(claims: PilotTurnClaims, options?: { limit?: number; cursor?: string }): Promise<Record<string, unknown>>;
   /** Returns current Shelf revision metadata for a mounted game. */
@@ -486,10 +498,14 @@ export async function createCloudBridge(
   const runWithPilotTurnActor = async <T>(
     claims: PilotTurnClaims,
     fn: () => Promise<T>,
+    trackingActor?: CloudTrackingBridgeActor,
   ): Promise<T> => {
     const owner: CloudDataOwner = { workspaceId: claims.workspaceId, userId: claims.userId };
     if (!isCloudDataOwner(owner)) return fn();
     const store = await storeFor(owner);
+    if (trackingActor) {
+      return runWithCloudTrackingActor(trackingActor, store.directory, fn);
+    }
     const baseActor = await ensureOwnerTrackingActor(owner, store.directory);
     if (!baseActor) return fn();
     const turnId = canonicalV2TurnId(claims.turnId);
@@ -601,17 +617,17 @@ export async function createCloudBridge(
       if (closing) return;
       await gameTools.stopPilotTurn(claims, reason);
     },
-    async callGameTool(claims, call) {
+    async callGameTool(claims, call, trackingActor) {
       if (closing) throw new games.GameError('The server is shutting down', 503, 'SHUTTING_DOWN', false);
-      return runWithPilotTurnActor(claims, () => gameTools.callGameTool(claims, call));
+      return runWithPilotTurnActor(claims, () => gameTools.callGameTool(claims, call), trackingActor);
     },
-    async createGame(claims, call) {
+    async createGame(claims, call, trackingActor) {
       if (closing) throw new games.GameError('The server is shutting down', 503, 'SHUTTING_DOWN', false);
-      return runWithPilotTurnActor(claims, () => gameTools.createGame(claims, call));
+      return runWithPilotTurnActor(claims, () => gameTools.createGame(claims, call), trackingActor);
     },
-    async createDesign(claims, call) {
+    async createDesign(claims, call, trackingActor) {
       if (closing) throw new games.GameError('The server is shutting down', 503, 'SHUTTING_DOWN', false);
-      return runWithPilotTurnActor(claims, () => gameTools.createDesign(claims, call));
+      return runWithPilotTurnActor(claims, () => gameTools.createDesign(claims, call), trackingActor);
     },
     async listGames(claims, listOptions) {
       if (closing) throw new games.GameError('The server is shutting down', 503, 'SHUTTING_DOWN', false);
