@@ -77,7 +77,13 @@ import {
   integrationHost,
 } from '../../shared/integration.ts';
 import { loadLibrarySkills, skillNextStep } from '../../shared/library-skill-catalog.ts';
-import { findAttachableMotionProject, motionAttachmentCatalog, type MotionAttachmentCatalogSource } from '../services/motion-attachment-catalog.ts';
+import {
+  findAttachableMotionProject,
+  listAttachableMotionProjects,
+  motionAttachmentCatalog,
+  type AttachableMotionProjectVisibility,
+  type MotionAttachmentCatalogSource,
+} from '../services/motion-attachment-catalog.ts';
 import { cloudPhase1Tools, cloudPhase1McpCapabilities } from '../../shared/cloud-phase1-tools.ts';
 import { MAX_GENERATION_PROMPT_LENGTH } from '../../shared/asset-limits.ts';
 import { assetMediaUrl } from '../../shared/asset-library.ts';
@@ -612,6 +618,7 @@ interface CloudBridge {
     owner: CloudDataOwner,
     session?: AmrPilotSession,
     trackingActor?: CloudTrackingBridgeActor,
+    requestOptions?: { oauthRestricted?: boolean },
   ): Promise<void>;
   stopPilotSession(sessionKey: string): Promise<void>;
   /** True while the Pilot turn the token names is still running for that chat and game; 503 while shutting down. */
@@ -672,6 +679,10 @@ interface CloudBridgeModule {
     motionCatalog?: {
       skill(id: string): Promise<{ title: string; technique?: string; repository?: string } | null>;
       template(id: string): Promise<{ title: string } | null>;
+    };
+    motionProjects?: {
+      find(workspaceId: string, projectId: string): Promise<{ title: string } | null>;
+      list?(workspaceId: string, visibility?: AttachableMotionProjectVisibility): Promise<Array<{ id: string; title: string; templateId?: string }>>;
     };
     library?: {
       index(workspaceId: string, input: CloudLibraryIndexInput): Promise<unknown>;
@@ -899,8 +910,12 @@ export function loadCloudBridge(config: Pick<AppConfig,
             trailers: createPgGameTrailerStores(db),
             // Which projects each conversation may read or write; game tools of a Pilot turn check it (OPEND-6489).
             projects: createPgChatProjectStores(db),
-            // Attached Motion projects are checked against the workspace's projects before a turn starts (OPEND-6673).
-            motionProjects: { find: (workspaceId: string, projectId: string) => findAttachableMotionProject(db, workspaceId, projectId) },
+            // Attached Motion projects are listed and checked against the workspace's projects (OPEND-6673, OPEND-6781).
+            motionProjects: {
+              find: (workspaceId: string, projectId: string) => findAttachableMotionProject(db, workspaceId, projectId),
+              list: (workspaceId: string, visibility?: AttachableMotionProjectVisibility) =>
+                listAttachableMotionProjects(db, workspaceId, visibility),
+            },
           }
         : {}),
       ...(db && cloudDesignStudioEnabled(config, true)
@@ -5323,6 +5338,8 @@ export function createApiApp(deps: CreateApiAppDeps): {
         email: auth.email ?? null,
         traceId: c.req.header(V2_HEADER_NAMES.traceId) ?? c.req.header('x-request-id') ?? null,
       },
+      // An OAuth agent token reads the workspace's Motion projects of its own person only (OPEND-6781).
+      { oauthRestricted: auth.authMethod === 'oauth_bearer' },
     );
     return RESPONSE_ALREADY_SENT;
   };
