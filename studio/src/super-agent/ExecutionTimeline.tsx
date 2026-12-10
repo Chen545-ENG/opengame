@@ -39,7 +39,7 @@ import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
 import { openBalanceGate, openConcurrencyGate } from '../motion/monetization/monetizationGateBus';
 import { useAccountSummary } from '../motion/AccountSettings';
 import { formatBalance, quotaShare } from '../motion/BalanceEntry';
-import { reportEntitlementGateClick, reportEntitlementGateView } from '../motion/pageTracking';
+import { reportAgentGateClickV2, reportEntitlementGateClick, reportEntitlementGateView } from '../motion/pageTracking';
 import { trackV2ElementClicked, trackV2ElementViewed } from '../motion/trackingV2';
 import { normalizeHookId } from '../../../tracking/v2/contract.ts';
 import { ArtifactDeliverableCard } from './ArtifactDeliverableCard';
@@ -3558,6 +3558,7 @@ export function GateActionCard({
 
   function handleViewBilling() {
     if (hookId) {
+      reportAgentGateClickV2('view_billing', hookId, entryId);
       reportEntitlementGateClick(
         'creative_studio',
         'view_billing',
