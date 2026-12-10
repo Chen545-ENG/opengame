@@ -139,6 +139,16 @@ test('Embedded email sign-in and registration preserve the document and drafts; 
         assert.ok(Math.abs(geometry.x + geometry.width / 2 - geometry.viewportWidth / 2) < 2, 'modal is horizontally centered');
         assert.ok(Math.abs(geometry.y + geometry.height / 2 - geometry.viewportHeight / 2) < 2, 'modal is vertically centered');
         assert.match(geometry.background, /^rgb\(/, 'modal uses a solid theme surface');
+        const providerLayout = await modal.locator('.amr-auth-surface').evaluate(surface => {
+          const bounds = surface.getBoundingClientRect();
+          return Array.from(surface.querySelectorAll('.amr-auth-provider')).map(button => {
+            const rect = button.getBoundingClientRect();
+            const text = button.querySelector('span');
+            return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1
+              && text.scrollWidth <= text.clientWidth + 1;
+          });
+        });
+        assert.ok(providerLayout.every(Boolean), 'provider buttons and hosted redirect notices fit the form');
         if (method !== 'turnstile') {
           const inputHeight = await modal.getByLabel('Email address', { exact: true }).evaluate(node => node.getBoundingClientRect().height);
           const actionHeight = await modal.getByRole('button', { name: 'Continue', exact: true }).evaluate(node => node.getBoundingClientRect().height);
