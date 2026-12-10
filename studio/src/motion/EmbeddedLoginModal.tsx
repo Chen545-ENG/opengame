@@ -4,12 +4,14 @@ import { useI18n } from '../i18n/I18n';
 import { OpenDesignLoadingMark } from '../components/ui/OpenDesignLoadingMark';
 import { buildLoginUrl, probeHostedAccountAfterSignIn, useAccountSummary } from './AccountSettings';
 import { clearGuestStudioAutoSubmit, currentReturnToPath, readAuthPendingDraft, saveAuthPendingDraft } from './authRecoveryStore';
-import { EmbeddedAuthFormFallback, type AuthProviders, type EmbeddedAuthTransport } from './EmbeddedAuthFormFallback';
+import { EmbeddedAuthForm, type EmbeddedAuthFormProps } from '@powerformer-internal/auth-ui';
+import '@powerformer-internal/auth-ui/styles.css';
+import { useShownStudioTheme } from '../utils/studioTheme';
 import type { EntitlementPromoModalProps } from './EntitlementPromoModal';
 import { MotionGoogleOneTap } from './googleOneTap';
 import './EmbeddedLoginModal.css';
 
-type Begin = AuthProviders & { attemptId: string; embeddedEmailEnabled: boolean };
+type Begin = EmbeddedAuthFormProps['providers'] & { attemptId: string; embeddedEmailEnabled: boolean };
 type Start = { kind: 'password' | 'register' | 'set_password' };
 type Verify = { stage: 'profile'; needsName: boolean };
 
@@ -35,6 +37,7 @@ const completeGoogleAttempt = (action: 'cancel' | 'finish', challengeId: string 
 
 export function EmbeddedLoginModal(props: EntitlementPromoModalProps) {
   const { locale, t } = useI18n();
+  const theme = useShownStudioTheme();
   const { account, error: accountError } = useAccountSummary();
   const dialog = useRef<HTMLDialogElement>(null);
   const [configuration, setConfiguration] = useState<Begin | null>(null);
@@ -137,7 +140,7 @@ export function EmbeddedLoginModal(props: EntitlementPromoModalProps) {
     if (closed.current) return;
     (props.onCompleted ?? props.onClose)();
   };
-  const transport: EmbeddedAuthTransport = {
+  const transport: EmbeddedAuthFormProps['transport'] = {
     start: async ({ email, locale: language, turnstileToken, flowId }) => {
       setEmailStarted(true);
       await completeGoogleAttempt('cancel', googleChallenge.current);
@@ -150,13 +153,13 @@ export function EmbeddedLoginModal(props: EntitlementPromoModalProps) {
     password: ({ password, turnstileToken }) => request('password', { password, ...(turnstileToken ? { turnstileToken } : {}) }, activeId.current!),
   };
   if (!props.open) return null;
-  return <dialog ref={dialog} className="om-dialog om-embedded-auth" aria-labelledby="om-embedded-auth-title"
+  return <dialog ref={dialog} className="om-dialog om-embedded-auth" data-theme={theme} aria-label={t('Welcome to OpenDesign')}
     onCancel={event => { event.preventDefault(); close(); }}>
-    <div className="om-embedded-auth-heading">
-      <Button type="button" variant="ghost" className="om-embedded-auth-close" aria-label={t('Close')} onClick={close}>×</Button>
-      <h1 id="om-embedded-auth-title">{t('Welcome to OpenDesign')}</h1>
+    <Button type="button" variant="ghost" className="om-embedded-auth-close" aria-label={t('Close')} onClick={close}>×</Button>
+    {(!configuration || redirecting) && <div className="om-embedded-auth-heading">
+      <h1>{t('Welcome to OpenDesign')}</h1>
       <p className="om-muted">{t('Turn your ideas into designs.')}</p>
-    </div>
+    </div>}
     {redirecting && <div className="om-embedded-auth-loading" role="status"><OpenDesignLoadingMark height={28} /><span>{t('Connecting…')}</span></div>}
     {!redirecting && !configuration && !failed && <div className="om-embedded-auth-loading" role="status"><OpenDesignLoadingMark height={28} /><span>{t('Connecting…')}</span></div>}
     {failed && !redirecting && <>
@@ -164,11 +167,12 @@ export function EmbeddedLoginModal(props: EntitlementPromoModalProps) {
       <Button variant="primary" type="button" onClick={hosted}>{t('Continue on OpenDesign')}</Button>
     </>}
     {configuration && !redirecting && !configuration.embeddedEmailEnabled && configuration.providers.includes('email') && <p className="om-muted">{t('Email sign-in continues on OpenDesign.')}</p>}
-    {configuration && !redirecting && <EmbeddedAuthFormFallback key={attemptVersion} locale={locale} providers={{
+    {configuration && !redirecting && <EmbeddedAuthForm key={attemptVersion} locale={locale} providers={{
       ...configuration,
       providers: configuration.embeddedEmailEnabled ? configuration.providers : configuration.providers.filter(provider => provider !== 'email'),
     }} transport={transport}
       onAuthenticated={authenticated} onProvider={hosted} onHostedRecovery={hosted}
+      hostedRecoveryLabel={t('Continue on OpenDesign')}
       onRestart={() => { setConfiguration(null); setFailed(false); setEmailStarted(false); setAttemptVersion(value => value + 1); }}
       redirectProviders={['google', 'github', 'apple']} termsUrl="https://open-design.ai/terms" privacyUrl="https://open-design.ai/privacy"
       hideGoogleFallback={googleReady && !googleError && !emailStarted}
