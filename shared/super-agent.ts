@@ -296,10 +296,12 @@ export type SuperAgentResourceAttachment = {
   id: string;
   kind: SuperAgentResourceKind;
   /** Publish panel selection. versionId identifies the selected game revision. */
-  publishTarget?: 'taptap' | HostedPackageTarget;
-  publishAction?: 'guide' | 'sdk' | 'fix';
-  /** Source labels of failed Studio checks. Pilot recognizes only known check labels. */
+  publishTarget?: 'taptap' | 'compliance' | HostedPackageTarget;
+  publishAction?: 'guide' | 'sdk' | 'fix' | 'remake';
+  /** Source labels of failed Studio checks (or allowlisted compliance rule IDs for publishTarget='compliance'). */
   publishChecks?: string[];
+  /** Whether China store compliance checks are included when publishTarget='compliance'. */
+  publishChinaStore?: boolean;
   title: string;
   subtitle?: string;
   playableAd?: boolean;

@@ -4423,7 +4423,7 @@ export class GameProjects {
           ? 'needs-compliance'
           : 'clean';
       const relevantChecks = status === 'template-risk' ? templateFails : storeFails;
-      const reasons = [...new Set(relevantChecks.flatMap(c => c.findings.map(f => f.rule)))].slice(0, 4);
+      const reasons = [...new Set(relevantChecks.flatMap(c => c.findings.map(f => f.rule)))];
       const summary: GameComplianceAuditSummary = {
         status,
         passed: status === 'clean',

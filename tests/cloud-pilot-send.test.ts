@@ -306,6 +306,119 @@ test('pilot input: feeds selfTest, cover + gameplayScreenshots (capped at 3), re
     assert.doesNotMatch(instructions ?? '', /openmotion-game|skills-v2\/publish/);
   }
 
+  // Compliance publish handoff: Yellow surgical fix carries allowlisted rules + pre/post compliance audit instructions
+  const complianceFix = await pilotPublishInstructions(
+    {
+      id: 'g-1',
+      kind: 'game-project',
+      title: 'My Garden',
+      publishTarget: 'compliance',
+      publishAction: 'fix',
+      versionId: 'r14',
+      publishChecks: ['raw-emoji-sprite-slop', 'untrusted-client-injection'],
+    },
+    { gameId: 'g-1', shelfProjectId: 'shelf-1' },
+    'https://studio.example',
+    'portrait',
+    async () => 'r14',
+  );
+  assert.ok(complianceFix?.includes('references/game-original-remake.md'), complianceFix);
+  assert.ok(complianceFix?.includes('raw-emoji-sprite-slop'), complianceFix);
+  assert.ok(complianceFix?.includes('verifier="compliance", params={triage:true, chinaStore:false}'), complianceFix);
+  assert.doesNotMatch(complianceFix ?? '', /untrusted-client-injection|openmotion_/);
+
+  const complianceChinaFix = await pilotPublishInstructions(
+    {
+      id: 'g-1',
+      kind: 'game-project',
+      title: 'My Garden',
+      publishTarget: 'compliance',
+      publishAction: 'fix',
+      versionId: 'r14',
+      publishChinaStore: true,
+      publishChecks: ['missing-health-game-notice'],
+    },
+    { gameId: 'g-1', shelfProjectId: 'shelf-1' },
+    'https://studio.example',
+    'portrait',
+    async () => 'r14',
+  );
+  assert.ok(complianceChinaFix?.includes('missing-health-game-notice'), complianceChinaFix);
+  assert.ok(complianceChinaFix?.includes('chinaStore:true'), complianceChinaFix);
+
+  await assert.rejects(
+    () => pilotPublishInstructions(
+      { id: 'g-1', kind: 'game-project', title: 'My Garden', publishTarget: 'compliance', publishAction: 'fix', versionId: 'r13' },
+      { gameId: 'g-1', shelfProjectId: 'shelf-1' },
+      'https://studio.example',
+      'portrait',
+      async () => 'r14',
+    ),
+    /publish_revision_changed|no longer current/,
+  );
+
+  // Compliance remake on an owned template copy enforces revision matching, includes title/prompt on create,
+  // and sequences capture_cover -> provenance -> passing compliance audit -> COMMERCIAL_AUDIT.md -> ready.
+  const complianceRemake = await pilotPublishInstructions(
+    {
+      id: 'g-copy-1',
+      kind: 'game-project',
+      title: 'Cocos Demo Copy',
+      versionId: 'r2',
+      publishTarget: 'compliance',
+      publishAction: 'remake',
+      publishChecks: ['cocos-runtime-dir', 'evil-prompt'],
+    },
+    { gameId: 'g-copy-1', shelfProjectId: 'shelf-copy-1' },
+    'https://studio.example',
+    'portrait',
+    async () => 'r2',
+  );
+  assert.ok(complianceRemake?.includes('references/game-original-remake.md'), complianceRemake);
+  assert.ok(complianceRemake?.includes('cocos-runtime-dir'), complianceRemake);
+  assert.ok(complianceRemake?.includes('opendesign_project_write(action="create", studio="game", requestId=..., title=..., prompt=...)'), complianceRemake);
+  assert.ok(complianceRemake?.includes('action="capture_cover") BEFORE finalizing provenance'), complianceRemake);
+  assert.ok(complianceRemake?.includes('write that passing markdownReport to COMMERCIAL_AUDIT.md'), complianceRemake);
+  assert.doesNotMatch(complianceRemake ?? '', /evil-prompt|opendesign_present|openmotion_/);
+
+  await assert.rejects(
+    () => pilotPublishInstructions(
+      {
+        id: 'g-copy-1',
+        kind: 'game-project',
+        title: 'Cocos Demo Copy',
+        versionId: 'r1',
+        publishTarget: 'compliance',
+        publishAction: 'remake',
+      },
+      { gameId: 'g-copy-1', shelfProjectId: 'shelf-copy-1' },
+      'https://studio.example',
+      'portrait',
+      async () => 'r2',
+    ),
+    /publish_revision_changed|no longer current/,
+  );
+
+  await assert.rejects(
+    () => pilotPublishInstructions(
+      { id: 'tmpl-1', kind: 'game-project', title: 'Unmounted Template', publishTarget: 'compliance', publishAction: 'remake' },
+      { gameId: 'tmpl-1' },
+      'https://studio.example',
+      'portrait',
+    ),
+    /Reopen Publish/,
+  );
+
+  await assert.rejects(
+    () => pilotPublishInstructions(
+      { id: 'g-1', kind: 'game-project', title: 'My Garden', publishTarget: 'compliance', publishAction: 'guide' },
+      { gameId: 'g-1', shelfProjectId: 'shelf-1' },
+      'https://studio.example',
+      'portrait',
+    ),
+    /Reopen Publish/,
+  );
+
   const baseFiles = [
     { path: 'index.html', size: 120, etag: 'e-html' },
     { path: 'main.js', size: 340, etag: 'e-js' },
