@@ -2880,6 +2880,7 @@ export class GameProjects {
       studio: 'game',
       createMode: 'brief',
       ...(refShareId ? { refShareId } : {}),
+      ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
       caller: bridge.actor.caller ?? 'user',
       ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
       createdAt: new Date(now),
@@ -3374,6 +3375,8 @@ export class GameProjects {
     if (!await this.verifiedShelfProjectId(id, stored)) throw new GameError('Game has no Shelf project', 409);
     if (stored.shelfFiles === filesDigest) return;
     if (playable && revision === stored.shelfRevision && (stored.status === 'draft' || stored.status === 'building')) return;
+    const previousStatus = stored.status;
+    const previousDeliveredRevision = stored.deliveredShelfRevision;
     stored.shelfFiles = filesDigest;
     const now = new Date().toISOString();
     stored.visualRevision = randomUUID();
@@ -3404,7 +3407,25 @@ export class GameProjects {
     }
     stored.updatedAt = now;
     await this.save(id, stored);
-    return this.get(id);
+    const card = await this.get(id);
+    if (playable && ((previousStatus !== 'ready' && previousStatus !== 'published') || previousDeliveredRevision !== revision)) {
+      const bridge = getCloudTrackingBridge(this.root);
+      if (bridge) {
+        const verification = stored.selfTestVerification?.outcome === 'verified' ? 'playtest_passed' : 'status_set';
+        void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
+          workId: id,
+          workType: 'game',
+          studio: 'game',
+          dedupKey: `shelf:${revision}`.slice(0, 200),
+          verification,
+          hasManualEdit: false,
+          ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+          ...(bridge.actor.turnId ? { turnId: bridge.actor.turnId } : {}),
+          workCreatedAt: stored.createdAt ? new Date(stored.createdAt) : null,
+        })).catch(() => {});
+      }
+    }
+    return card;
   }
   private async isUntouchedDraftUnlocked(id: string): Promise<boolean> {
     let dir: string;
@@ -3705,7 +3726,9 @@ export class GameProjects {
         createMode: isUserRemix ? 'remix' : 'template',
         ...(isUserRemix ? { sourceWorkId: id } : { templateId: id }),
         ...(refShareId ? { refShareId } : {}),
-        caller: 'user',
+        ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+        caller: bridge.actor.caller ?? 'user',
+        ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
         createdAt: committed.game.createdAt ? new Date(committed.game.createdAt) : new Date(),
       })).catch(() => {});
     }
@@ -4157,9 +4180,14 @@ export class GameProjects {
         preloadedTextFiles = undefined;
       }
     }
-    const remixState = shelfSnapshot && shelfProjectId
+    let remixState = shelfSnapshot && shelfProjectId
       ? await this.readShelfRemixStateAtRevision(shelfProjectId, shelfSnapshot.revision, options.game)
       : options.game.remixState;
+    if (!remixState && !shelfSnapshot) {
+      const diskRemixState = await readFile(path.join(options.dir, SHELF_REMIX_STATE_PATH), 'utf8')
+        .then(raw => normalizePersistedRemixState(JSON.parse(raw)) ?? undefined, () => undefined);
+      if (diskRemixState) remixState = diskRemixState;
+    }
     return collectGameAssetManifestFromDir({
       dir: options.dir,
       allFiles: files,
@@ -5473,12 +5501,20 @@ server.listen(port, '127.0.0.1', () => {
     if (status === 'ready') {
       const bridge = getCloudTrackingBridge(this.root);
       if (bridge) {
+        const selfTestRev = game.selfTestVerification?.shelfRevision && game.selfTestVerification.shelfRevision !== 'local'
+          ? game.selfTestVerification.shelfRevision
+          : undefined;
+        const shelfRev = game.shelfProjectId ? (selfTestRev ?? game.deliveredShelfRevision ?? game.shelfRevision) : undefined;
+        const dedupKey = shelfRev ? `shelf:${shelfRev}`.slice(0, 200) : `status:${game.updatedAt || 'ready'}`;
+        const verification = game.selfTestVerification?.outcome === 'verified' ? 'playtest_passed' : 'status_set';
         void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
           workId: id,
           workType: 'game',
           studio: 'game',
-          dedupKey: `status:${game.updatedAt || 'ready'}`,
-          verification: 'status_set',
+          dedupKey,
+          verification,
+          ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+          ...(bridge.actor.turnId ? { turnId: bridge.actor.turnId } : {}),
           workCreatedAt: game.createdAt ? new Date(game.createdAt) : null,
         })).catch(() => {});
       }
@@ -5508,12 +5544,20 @@ server.listen(port, '127.0.0.1', () => {
     const card = await this.get(id);
     const bridge = getCloudTrackingBridge(this.root);
     if (bridge) {
+      const selfTestRev = game.selfTestVerification?.shelfRevision && game.selfTestVerification.shelfRevision !== 'local'
+        ? game.selfTestVerification.shelfRevision
+        : undefined;
+      const shelfRev = game.shelfProjectId ? (selfTestRev ?? game.deliveredShelfRevision ?? game.shelfRevision) : undefined;
+      const dedupKey = shelfRev ? `shelf:${shelfRev}`.slice(0, 200) : `publish:${game.updatedAt}`;
+      const verification = game.selfTestVerification?.outcome === 'verified' ? 'playtest_passed' : 'status_set';
       void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
         workId: id,
         workType: 'game',
         studio: 'game',
-        dedupKey: `publish:${game.updatedAt}`,
-        verification: 'status_set',
+        dedupKey,
+        verification,
+        ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+        ...(bridge.actor.turnId ? { turnId: bridge.actor.turnId } : {}),
         workCreatedAt: game.createdAt ? new Date(game.createdAt) : null,
       })).catch(() => {});
     }
@@ -5960,12 +6004,18 @@ server.listen(port, '127.0.0.1', () => {
     const bridge = getCloudTrackingBridge(this.root);
     if (bridge && Array.isArray(result.clients) && result.clients.length > 0) {
       if (didPlaytestClientsPass(result.clients)) {
+        const shelfRev = current.shelfProjectId
+          ? (current.deliveredShelfRevision ?? current.shelfRevision)
+          : undefined;
+        const dedupKey = shelfRev ? `shelf:${shelfRev}`.slice(0, 200) : `playtest:${current.updatedAt || current.id}`;
         void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
           workId: id,
           workType: 'game',
           studio: 'game',
-          dedupKey: `playtest:${current.updatedAt || current.id}`,
+          dedupKey,
           verification: 'playtest_passed',
+          ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+          ...(bridge.actor.turnId ? { turnId: bridge.actor.turnId } : {}),
           workCreatedAt: current.createdAt ? new Date(current.createdAt) : null,
         })).catch(() => {});
       }

@@ -490,7 +490,7 @@ export function FableModelHubView({
                   type="button"
                   variant="ghost"
                   className="om-button h-auto"
-                  onClick={() => openGameDetail(featuredGame, 'hub_hero', activeSpotlightIndex)}
+                  onClick={() => openGameDetail(featuredGame, 'hub_hero', activeSpotlightIndex + 1)}
                 >
                   <RemixIcon name="play-fill" size={15} />
                   <span>{t('Play featured game')}</span>
@@ -561,7 +561,7 @@ export function FableModelHubView({
                           setSpotlightIndex(index);
                           return;
                         }
-                        openGameDetail(game, 'hub_hero', index);
+                        openGameDetail(game, 'hub_hero', index + 1);
                       }}
                     >
                       <img src={cover} alt="" />
@@ -699,7 +699,7 @@ export function FableModelHubView({
                         title={description}
                         onPointerEnter={() => preconnectExternalGame(game)}
                         onFocus={() => preconnectExternalGame(game)}
-                        onClick={() => openGameDetail(game, 'hub_videos', index >= 0 ? index : undefined)}
+                        onClick={() => openGameDetail(game, 'hub_videos', index >= 0 ? index + 1 : undefined)}
                       >
                         {cover ? (
                           <img src={cover} alt="" loading="lazy" decoding="async" />
@@ -763,7 +763,7 @@ export function FableModelHubView({
                               target="_blank"
                               rel="noopener noreferrer"
                               title={t('Original post by {author}', { author })}
-                              onClick={() => trackHub('hub_videos', 'open_external', { game, position: index >= 0 ? index : undefined })}
+                              onClick={() => trackHub('hub_videos', 'open_external', { game, position: index >= 0 ? index + 1 : undefined })}
                             >
                               <span>{author}</span>
                               <RemixIcon name="arrow-right-up-line" size={11} />

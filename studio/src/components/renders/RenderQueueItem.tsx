@@ -21,6 +21,7 @@ import { newCampaignEntryId } from "../../motion/campaignAttribution";
 import { FirstExportUpsellBar } from "../../motion/monetization/FirstExportUpsellBar";
 import { trackV2ElementClicked, trackV2ElementViewed } from "../../motion/trackingV2";
 import { copyTextToClipboard } from "../../utils/clipboard";
+import { normalizeHookId, sanitizeSnakeEnum, sanitizeV2EntityId } from "../../../../tracking/v2/contract.ts";
 
 const EXPORT_UPSELL_DISMISSED_KEY = 'openmotion.export-upsell.dismissed';
 function isExportUpsellDismissed(): boolean {
@@ -172,6 +173,22 @@ export const RenderQueueItem = memo(function RenderQueueItem({
     e.stopPropagation();
     if (fileRequest.current) return;
     trackStudioClick("export_panel", "download_render", projectId, clickMethod(e));
+    const jobFormat = typeof job.settings?.format === 'string'
+      ? job.settings.format
+      : typeof job.settings?.render_format === 'string'
+        ? job.settings.render_format
+        : undefined;
+    trackV2ElementClicked(
+      {
+        page: 'studio',
+        scene: 'video',
+        area: 'render_queue',
+        element: 'download_export',
+        work_id: sanitizeV2EntityId(projectId),
+        option_value: sanitizeSnakeEnum(jobFormat),
+      },
+      { studio: 'motion', workType: 'motion' },
+    );
     const finish = beginStudioIo('download_render');
     const fileStatus = await checkFile();
     if (fileStatus !== 'available') {
@@ -218,6 +235,18 @@ export const RenderQueueItem = memo(function RenderQueueItem({
     if (!isComplete || !canAccessFile || upsellDismissed || !chrome || upsellTrackedRef.current) return;
     if (typeof window === 'undefined') return;
     upsellTrackedRef.current = true;
+    trackV2ElementViewed(
+      {
+        page: 'studio',
+        scene: 'video',
+        area: 'render_queue',
+        element: 'banner',
+        hook_id: normalizeHookId('export_done_upsell'),
+        entry_id: upsellEntryIdRef.current,
+        work_id: sanitizeV2EntityId(projectId),
+      },
+      { studio: 'motion', workType: 'motion' },
+    );
     void import('../../motion/tracking').then(({ trackMotion }) => trackMotion('surface_view', {
       page_name: 'studio',
       area: 'entitlement_gate',
@@ -303,6 +332,16 @@ export const RenderQueueItem = memo(function RenderQueueItem({
               onClick={(e) => {
                 e.stopPropagation();
                 trackStudioClick("export_panel", "cancel_render", projectId, clickMethod(e));
+                trackV2ElementClicked(
+                  {
+                    page: 'studio',
+                    scene: 'video',
+                    area: 'render_queue',
+                    element: 'cancel_export',
+                    work_id: sanitizeV2EntityId(projectId),
+                  },
+                  { studio: 'motion', workType: 'motion' },
+                );
                 onCancel();
               }}
             >
@@ -319,6 +358,16 @@ export const RenderQueueItem = memo(function RenderQueueItem({
                   onClick={(e) => {
                     e.stopPropagation();
                     trackStudioClick("export_panel", "cancel_render", projectId, clickMethod(e));
+                    trackV2ElementClicked(
+                      {
+                        page: 'studio',
+                        scene: 'video',
+                        area: 'render_queue',
+                        element: 'cancel_export',
+                        work_id: sanitizeV2EntityId(projectId),
+                      },
+                      { studio: 'motion', workType: 'motion' },
+                    );
                     onCancel();
                   }}
                 >
@@ -428,6 +477,19 @@ export const RenderQueueItem = memo(function RenderQueueItem({
             <Button size="sm" variant="ghost" onClick={() => {
               const entryId = upsellEntryIdRef.current;
               upsellEntryIdRef.current = newCampaignEntryId();
+              trackV2ElementClicked(
+                {
+                  page: 'studio',
+                  scene: 'video',
+                  area: 'render_queue',
+                  element: 'export_upsell_cta',
+                  option_value: 'audio',
+                  hook_id: normalizeHookId('export_done_upsell'),
+                  entry_id: entryId,
+                  work_id: sanitizeV2EntityId(projectId),
+                },
+                { studio: 'motion', workType: 'motion' },
+              );
               if (typeof window !== 'undefined') {
                 void import('../../motion/tracking').then(({ trackMotion }) => trackMotion('ui_click', {
                   page_name: 'studio', area: 'entitlement_gate', element: 'open_assets',
@@ -443,6 +505,19 @@ export const RenderQueueItem = memo(function RenderQueueItem({
             <Button size="sm" variant="ghost" onClick={() => {
               const entryId = upsellEntryIdRef.current;
               upsellEntryIdRef.current = newCampaignEntryId();
+              trackV2ElementClicked(
+                {
+                  page: 'studio',
+                  scene: 'video',
+                  area: 'render_queue',
+                  element: 'export_upsell_cta',
+                  option_value: 'image',
+                  hook_id: normalizeHookId('export_done_upsell'),
+                  entry_id: entryId,
+                  work_id: sanitizeV2EntityId(projectId),
+                },
+                { studio: 'motion', workType: 'motion' },
+              );
               if (typeof window !== 'undefined') {
                 void import('../../motion/tracking').then(({ trackMotion }) => trackMotion('ui_click', {
                   page_name: 'studio', area: 'entitlement_gate', element: 'open_assets',

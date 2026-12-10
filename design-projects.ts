@@ -45,6 +45,8 @@ import {
   type DesignSystemSoftWarningItem,
 } from './shared/design-system-audit.ts';
 import { DesignDeployService, designDeployFor } from './gateway/design-deploy.ts';
+import { getCloudTrackingBridge } from './gateway/cloud-tracking-context.ts';
+import type { V2WorkType } from './tracking/v2/enums.ts';
 import { requireLocalPublishApproval, requireLocalPublishIdentity } from './gateway/publish-approval.ts';
 import { buildMediaSettingsHandoff } from './gateway/media-use.ts';
 import { uuidForRequest } from './gateway/request-uuid.ts';
@@ -97,6 +99,13 @@ const BLOCKED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:', 'f
 const TEXT_EXTS = new Set(['html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'json', 'md', 'markdown', 'txt', 'svg', 'xml', 'csv', 'yaml', 'yml', 'glsl', 'vert', 'frag']);
 const BINARY_IMPORT_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'ico', 'bmp', 'svg', 'woff', 'woff2', 'ttf', 'otf', 'mp3', 'wav', 'ogg', 'mp4', 'webm']);
 const IMPORT_EXTS = new Set([...TEXT_EXTS, 'png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'ico', 'bmp', 'woff', 'woff2', 'ttf', 'otf', 'pdf', 'mp3', 'wav', 'ogg', 'mp4', 'webm', 'wasm', 'map', 'webmanifest']);
+
+export function designScenarioToV2WorkType(scenario: string | null | undefined): V2WorkType {
+  if (scenario === 'deck') return 'ppt';
+  if (scenario === 'web-clone') return 'website';
+  if (scenario === 'prototype' || scenario === 'mobile-app' || scenario === 'live-artifact') return 'prototype';
+  return 'design';
+}
 
 export type DesignAssetResolver = (ref: { assetId: string; versionId: string }) => Promise<{
   asset: { id: string; name: string; modality: string };
@@ -1859,7 +1868,11 @@ export class DesignProjects {
    * Records the files an Agent committed to the project's files directly, from a mounted cloud session (OPEND-6489),
    * as an Agent version; `version` is null when the latest version already has these files.
    */
-  async recordAgentChange(id: string, origin = ''): Promise<{ project: DesignProjectDetail; version: DesignVersion | null }> {
+  async recordAgentChange(
+    id: string,
+    origin = '',
+    tracking?: { chatId?: string; turnId?: string },
+  ): Promise<{ project: DesignProjectDetail; version: DesignVersion | null }> {
     return this.lock(async () => {
       const stored = await this.stored(id, { trashed: false });
       const snapshot = await this.files.snapshot(stored);
@@ -1871,7 +1884,24 @@ export class DesignProjects {
       stored.updatedAt = Date.now();
       await this.records.save(stored);
       const version = await this.appendVersion(stored, snapshot, { source: 'agent', summary: 'Agent edit', entry: stored.entry });
-      return { project: await this.hydrate(stored, origin, snapshot), version };
+      const project = await this.hydrate(stored, origin, snapshot);
+      const bridge = getCloudTrackingBridge(this.root);
+      if (bridge) {
+        const chatId = tracking?.chatId ?? bridge.actor.chatId;
+        const turnId = tracking?.turnId ?? bridge.actor.turnId;
+        void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
+          workId: stored.id,
+          workType: designScenarioToV2WorkType(stored.scenario),
+          studio: 'design',
+          dedupKey: `design:${version.id}`.slice(0, 200),
+          verification: 'preview_verified',
+          hasManualEdit: false,
+          ...(chatId ? { chatId } : {}),
+          ...(turnId ? { turnId } : {}),
+          workCreatedAt: Number.isFinite(stored.createdAt) ? new Date(stored.createdAt) : null,
+        })).catch(() => {});
+      }
+      return { project, version };
     });
   }
 
@@ -1942,6 +1972,20 @@ export class DesignProjects {
         source: template ? 'template' : 'blank',
         createdAt: now, updatedAt: now, trashedAt: null,
       }, files, { source: 'create', summary: template ? `Created from template ${template.id}` : `Created blank ${scenario}` });
+      const bridge = getCloudTrackingBridge(this.root);
+      if (bridge) {
+        void Promise.resolve(bridge.hooks.onWorkCreated(bridge.actor, {
+          workId: stored.id,
+          workType: designScenarioToV2WorkType(stored.scenario),
+          studio: 'design',
+          createMode: template ? 'template' : 'brief',
+          ...(template ? { templateId: template.id } : {}),
+          ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+          caller: bridge.actor.caller ?? 'user',
+          ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
+          createdAt: new Date(stored.createdAt),
+        })).catch(() => {});
+      }
       return this.hydrate(stored, origin);
     }));
   }
@@ -1976,6 +2020,20 @@ export class DesignProjects {
         source: 'duplicate',
         createdAt: now, updatedAt: now, trashedAt: null,
       }, files, { source: 'create', summary: `Duplicated from ${source.title}` });
+      const bridge = getCloudTrackingBridge(this.root);
+      if (bridge) {
+        void Promise.resolve(bridge.hooks.onWorkCreated(bridge.actor, {
+          workId: stored.id,
+          workType: designScenarioToV2WorkType(stored.scenario),
+          studio: 'design',
+          createMode: 'remix',
+          sourceWorkId: source.id,
+          ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+          caller: bridge.actor.caller ?? 'user',
+          ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
+          createdAt: new Date(stored.createdAt),
+        })).catch(() => {});
+      }
       return this.hydrate(stored, origin);
     }));
   }
@@ -3937,6 +3995,19 @@ export class DesignProjects {
       source: 'import',
       createdAt: now, updatedAt: now, trashedAt: null,
     }, cleaned, { source: 'import', summary: `Imported ${cleaned.size} file(s)` });
+    const bridge = getCloudTrackingBridge(this.root);
+    if (bridge) {
+      void Promise.resolve(bridge.hooks.onWorkCreated(bridge.actor, {
+        workId: stored.id,
+        workType: designScenarioToV2WorkType(stored.scenario),
+        studio: 'design',
+        createMode: 'import',
+        ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+        caller: bridge.actor.caller ?? 'user',
+        ...(bridge.actor.clientApp ? { clientApp: bridge.actor.clientApp } : {}),
+        createdAt: new Date(stored.createdAt),
+      })).catch(() => {});
+    }
     return this.hydrate(stored, origin);
   }
 

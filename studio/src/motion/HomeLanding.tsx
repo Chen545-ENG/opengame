@@ -8,6 +8,8 @@ import { RemixIcon } from '../icons/RemixIcons';
 import type { SuperAgentHandoffPayload } from '../../../shared/capability-hub';
 import { BrandLogo } from '../../../packages/design-system/react/BrandLogo';
 import { send, slugField } from './reporting';
+import { trackV2ElementClicked } from './trackingV2';
+import { sanitizeSnakeEnum } from '../../../tracking/v2/contract.ts';
 import { homeBriefHandoff, queueSuperAgentHandoff } from './superAgentHandoff';
 import { clearAuthPendingDraft, isHomeBriefDraftAction, matchesAuthReturnPath, readAuthPendingDraft } from './authRecoveryStore';
 import { useOptionalWorkspaceChrome } from './WorkspaceChromeContext';
@@ -121,6 +123,16 @@ export function HomeLanding({ showCampaignHero, active, onExpireCampaign, onMark
         </div>}
         {showAgent && <AgentCard cloudMode={cloudMode} onSubmit={handoff => {
           // nav_target must be a hyphenated slug: an event with an invalid field is dropped whole.
+          trackV2ElementClicked(
+            {
+              page: 'explore',
+              area: 'composer',
+              element: 'try_prompt',
+              option_value: sanitizeSnakeEnum(handoff.mode ?? 'agent'),
+              nav_target: 'home',
+            },
+            { studio: 'super_agent' },
+          );
           track({ ...slugField('studio_id', handoff.mode ?? 'agent'), nav_target: 'super-agent' } as Record<string, string>);
           queueSuperAgentHandoff(handoff);
           onOpenAgent();
@@ -130,8 +142,23 @@ export function HomeLanding({ showCampaignHero, active, onExpireCampaign, onMark
         label="Models"
         viewportClassName="om-home-studios-viewport"
       >
-        {hubs.map(hub => (
-          <ModelHubCard key={hub.id} hub={hub} onOpen={() => { track({ ...slugField('hub_id', hub.id), nav_target: 'model-hub' } as Record<string, string>); onOpenModelHub(hub.id); }} />
+        {hubs.map((hub, index) => (
+          <ModelHubCard
+            key={hub.id}
+            hub={hub}
+            onOpen={() => {
+              trackV2ElementClicked({
+                page: 'explore',
+                area: 'home_model_rail',
+                element: 'open',
+                position: index + 1,
+                option_value: sanitizeSnakeEnum(hub.id),
+                nav_target: 'explore',
+              });
+              track({ ...slugField('hub_id', hub.id), nav_target: 'model-hub' } as Record<string, string>);
+              onOpenModelHub(hub.id);
+            }}
+          />
         ))}
       </HorizontalRail>
       <HomeModelGrid active={active} showCampaign={showCampaignHero} onExpireCampaign={onExpireCampaign} onMarkCheckoutReturn={onMarkGridCheckoutReturn} onNavigate={onOpenModel} />

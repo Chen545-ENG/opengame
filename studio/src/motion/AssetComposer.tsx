@@ -55,10 +55,12 @@ import { setPendingAttribution } from './entitlementAttribution';
 import { detectMonetizationGateFromError, openBalanceGate, openMonetizationGate, openResolutionGate } from './monetization/monetizationGateBus';
 import { newCampaignEntryId } from './campaignAttribution';
 import { saveUpgradeIntent } from './upgradeIntent';
-import { trackV2ElementClicked } from './trackingV2';
 import { mapCreativePageToV2Page } from '../router/routeRegistry';
 import { StudioFreeGateCard } from './monetization/StudioFreeGateCard';
 import { send } from './reporting';
+import { trackV2ElementClicked, trackV2ElementViewed } from './trackingV2';
+import { normalizeHookId, sanitizeSnakeEnum } from '../../../tracking/v2/contract.ts';
+import type { V2Page, V2PageScene } from '../../../tracking/v2/enums.ts';
 import { getStudioRandomInspirations, pickNextRandomInspiration } from '../super-agent/studioPromptStarters';
 import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
 
@@ -131,10 +133,26 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
     ),
     [draft.modality, scene?.id, locale],
   );
+  const v2Page: V2Page = studio ? 'studio' : 'home';
+  const v2Scene: V2PageScene = draft.modality === 'image' ? 'image' : draft.modality === 'video' ? 'video' : 'audio';
+  const v2StudioCtx = {
+    studio: draft.modality === 'image' ? ('design' as const) : ('motion' as const),
+    workType: draft.modality === 'image' ? ('design' as const) : draft.modality === 'video' ? ('motion' as const) : ('other' as const),
+  };
   const handlePickRandomMediaStarter = () => {
     const picked = pickNextRandomInspiration(mediaRandomInspirations, draft.prompt, lastRandomPromptRef.current);
     if (!picked) return;
     lastRandomPromptRef.current = picked;
+    trackV2ElementClicked(
+      {
+        page: v2Page,
+        scene: v2Scene,
+        area: 'prompt_starters',
+        element: 'random_inspiration',
+        option_value: sanitizeSnakeEnum(scene?.id ?? draft.modality),
+      },
+      v2StudioCtx,
+    );
     if (autoSubmitDraftKey) clearGuestStudioAutoSubmit(autoSubmitDraftKey);
     setDraft(current => ({ ...current, prompt: picked }));
     promptRef.current?.focus();
@@ -796,23 +814,58 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
     </div>}
   </div>;
 
-  const signInGateVisible = Boolean(openDesignMissing || (unconfiguredPreferred && preferred?.provider === 'account'));
+  const accountGuideOwned = Boolean(studio && preferred?.provider === 'account' && !selected && accountPrompt === 'sign-in');
+  const signInGateVisible = Boolean(
+    !isDock
+    && (openDesignMissing || (unconfiguredPreferred && preferred?.provider === 'account' && !accountGuideOwned)),
+  );
   const prevSignInGate = useRef(false);
   useEffect(() => {
     if (signInGateVisible && !prevSignInGate.current) {
+      trackV2ElementViewed(
+        {
+          page: v2Page,
+          scene: v2Scene,
+          area: 'entitlement_gate',
+          element: 'gate',
+          hook_id: normalizeHookId('studio_generate'),
+        },
+        v2StudioCtx,
+      );
       tracking.reportEntitlementGateView(trackingPage, 'studio_generate', { studio_id: effectiveStudioId, modality: draft.modality });
     }
     prevSignInGate.current = signInGateVisible;
-  }, [signInGateVisible, trackingPage, effectiveStudioId, draft.modality]);
+  }, [signInGateVisible, trackingPage, effectiveStudioId, draft.modality, v2Page, v2Scene]);
 
   const configureProvider = (providerId: string) => {
     if (providerId === 'account') {
       const entryId = tracking.newTrackingId();
       setPendingAttribution('sign_in', 'studio_generate', entryId, { studioId: effectiveStudioId, modality: draft.modality });
+      trackV2ElementClicked(
+        {
+          page: v2Page,
+          scene: v2Scene,
+          area: 'entitlement_gate',
+          element: 'sign_in',
+          hook_id: normalizeHookId('studio_generate'),
+          entry_id: entryId,
+        },
+        v2StudioCtx,
+      );
       send('ui_click', { page_name: trackingPage, area: 'asset_create', element: 'sign_in', hook_id: 'studio_generate', entry_id: entryId, studio_id: effectiveStudioId, modality: draft.modality });
       (openAccountSettings ?? openModelSettings)();
       return;
     }
+    trackV2ElementClicked(
+      {
+        page: v2Page,
+        scene: v2Scene,
+        area: 'media_generator',
+        element: 'connect_provider',
+        option_value: sanitizeSnakeEnum(providerId),
+      },
+      v2StudioCtx,
+    );
     (openProviderSettings ? () => openProviderSettings(providerId) : openModelSettings)();
   };
   const providerSetupMessage = t('Configure a provider or sign in to use media models.');

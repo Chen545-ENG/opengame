@@ -12,7 +12,7 @@ import { normalizeClientApp, normalizeWorkspaceType, sanitizeV2EntityId } from '
 import { trackingWorks } from '../db/schema/tracking-v2.ts';
 import type { V2Caller, V2ClientApp, V2ExportFormat } from '../../tracking/v2/enums.ts';
 import type { CloudTrackingHandle } from '../cloud-tracking.ts';
-import type { AuthContext } from '../contracts/auth.ts';
+import { resolveAuthClientAppRaw, type AuthContext } from '../contracts/auth.ts';
 import { CloudError, revisionConflict } from '../contracts/errors.ts';
 import type { JobCancelEvent, JobProgressEvent, ProjectEvent } from '../contracts/events.ts';
 import type { JobState } from '../contracts/jobs.ts';
@@ -469,7 +469,10 @@ export class ExportService {
             : ctx.entry === 'mcp' || ctx.authMethod === 'oauth_bearer'
               ? 'external_client'
               : 'user';
-        const clientApp = caller === 'external_client' ? normalizeClientApp(ctx.clientId).clientApp : undefined;
+        const clientApp =
+          caller === 'external_client'
+            ? normalizeClientApp(resolveAuthClientAppRaw(ctx)).clientApp
+            : undefined;
         const priorAttempts = await tx
           .select({ id: jobs.id })
           .from(jobs)
