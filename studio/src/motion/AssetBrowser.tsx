@@ -34,6 +34,7 @@ import { AssetHoverVideo } from './AssetHoverVideo';
 import { releaseMediaElement } from '../utils/releaseMediaElement';
 import { SettingsDialog } from './settingsPrimitives';
 import { useCloudDisklessMode, useIsKnownCloudGuest } from '../utils/cloudRuntime';
+import { getPrivateCacheEpoch, subscribePrivateCacheInvalidation } from './swrCache';
 import { assetRequest } from './assetClient';
 import { invalidateAssetListCache, peekCachedAssetList, runCachedAssetList, type AssetListArgs, type AssetListResult } from './assetCache';
 import { AssetsGuestEmptyState } from './EntitlementTouchpointCards';
@@ -168,14 +169,12 @@ export function useAssetBrowser({ kind, revision = 0, active = true, lockedSourc
   const [authRequired, setAuthRequired] = useState(() => cloudGuest);
   useEffect(() => {
     const onAccountChanged = () => {
-      invalidateAssetListCache();
       setResult(undefined);
       setLastLoaded(undefined);
       setAuthRequired(false);
       setRetry(value => value + 1);
     };
-    window.addEventListener('motion:account-changed', onAccountChanged);
-    return () => window.removeEventListener('motion:account-changed', onAccountChanged);
+    return subscribePrivateCacheInvalidation(onAccountChanged);
   }, []);
   const stale = Boolean(result && result.key !== requestKey);
   // Keep ordinary tab switches stable, but only show a search count and cards from its own settled request.
@@ -192,6 +191,8 @@ export function useAssetBrowser({ kind, revision = 0, active = true, lockedSourc
       return;
     }
     let cancelled = false;
+    const epoch = getPrivateCacheEpoch();
+    const isCurrent = () => !cancelled && epoch === getPrivateCacheEpoch();
     const cached = !query && !submitted && revision === 0 && retry === 0 ? peekCachedAssetList(listArgs) : undefined;
     if (cached) {
       const next = { ...cached, key: requestKey, fromCache: true };
@@ -213,14 +214,14 @@ export function useAssetBrowser({ kind, revision = 0, active = true, lockedSourc
         { force: revision > 0 || retry > 0 || submitted },
       )
         .then(next => {
-          if (cancelled) return;
+          if (!isCurrent()) return;
           setAuthRequired(false);
           const settled = { ...next, key: requestKey, fromCache: !fetchedFromNetwork };
           setResult(settled);
           setLastLoaded(settled);
         })
         .catch((failure: unknown) => {
-          if (cancelled) return;
+          if (!isCurrent()) return;
           if ((failure as { status?: number } | null)?.status === 401) {
             invalidateAssetListCache();
             setResult(undefined);
@@ -232,7 +233,7 @@ export function useAssetBrowser({ kind, revision = 0, active = true, lockedSourc
             setError(true);
           }
         })
-        .finally(() => { if (!cancelled) setLoading(false); });
+        .finally(() => { if (isCurrent()) setLoading(false); });
     };
     if (submitted) {
       runFetch();

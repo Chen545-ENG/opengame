@@ -20,6 +20,7 @@ import {
   invalidateAssetHistoryCache,
   invalidateAssetListCache,
   peekCachedAssetList,
+  peekCachedAssetHistory,
   prefetchAssetList,
 } from '../motion/assetClient';
 import { gatewayRequest, invalidateGatewayCache, peekCachedGateway, prefetchGateway } from '../motion/gatewayClient';
@@ -252,6 +253,41 @@ describe('top-bar & chat tab prefetch caches', () => {
 
     await assetRequest({ action: 'delete', assetId: 'asset-img-1' });
     expect(peekCachedAssetList(listArgs)).toBeUndefined();
+  });
+
+  it('purges prefetched asset lists and history before the Assets route mounts after an account event', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      if (parsed.arguments?.action === 'list') return jsonResponse({ assets: [sampleAsset], total: 1, nextOffset: null });
+      if (parsed.arguments?.action === 'jobs') return jsonResponse({ jobs: [{ id: 'job-a' }] });
+      return jsonResponse({ conversations: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    prefetchStudioTarget('assets');
+    await flushMicrotasks();
+    expect(peekCachedAssetList({})?.assets).toEqual([sampleAsset]);
+    expect(peekCachedAssetHistory()?.jobs).toHaveLength(1);
+
+    window.dispatchEvent(new Event('motion:account-changed'));
+    expect(peekCachedAssetList({})).toBeUndefined();
+    expect(peekCachedAssetHistory()).toBeUndefined();
+    const hook = mountHook(() => useAssetBrowser({ kind: 'all', active: false }));
+    expect(hook.snapshots[0]?.data).toBeUndefined();
+  });
+
+  it('retires standalone integration and workflow prefetches before their consumers mount', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) =>
+      String(input).includes('/integration') ? jsonResponse(sampleIntegration) : jsonResponse({ runs: [{ id: 'run-a' }], nextOffset: null }),
+    ));
+    prefetchIntegrationInfo();
+    prefetchScenarioHub();
+    await flushMicrotasks();
+    expect(peekCachedScenarioList()?.runs).toHaveLength(1);
+
+    window.dispatchEvent(new Event('motion:account-changed'));
+    expect(peekCachedScenarioList()).toBeUndefined();
+    const hook = mountHook(() => useIntegrationInfo());
+    expect(hook.snapshots[0]?.info).toBeNull();
   });
 
   it('prevents a slower earlier list request from overwriting a newer forced refresh in cache', async () => {

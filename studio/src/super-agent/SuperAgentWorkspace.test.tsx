@@ -12012,10 +12012,14 @@ it('reloads a cloud deep link when the signed-in account identity is established
   expect(originalStream.closed).toBe(true);
   expect(onChatIdChange).not.toHaveBeenCalled();
 
-  // An account notification that does not change the cache owner is not a new load.
+  // Account notifications also retire the current session generation before its
+  // identity is re-verified, even if the scope string has not changed yet.
+  const hydratedStream = MockEventSource.instances.at(-1)!;
   await act(async () => window.dispatchEvent(new Event('motion:account-changed')));
   await flush();
-  expect(chatGets).toBe(2);
+  expect(chatGets).toBe(3);
+  expect(hydratedStream.closed).toBe(true);
+  expect(MockEventSource.instances.at(-1)).not.toBe(hydratedStream);
 });
 
 it.each(['before', 'after'])('keeps the conversation readable when a successful SSE snapshot arrives %s a failed initial GET', async order => {

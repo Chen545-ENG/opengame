@@ -22,6 +22,7 @@ import { AssetGenerationPlaceholder } from './AssetGenerationPlaceholder';
 import { MediaGenerationHistory } from './MediaGenerationHistory';
 import { assetRequest, uploadLibraryAsset } from './assetClient';
 import { captureVideoLastFrame } from './videoLastFrame';
+import { getPrivateCacheEpoch, subscribePrivateCacheInvalidation } from './swrCache';
 import { peekCachedAssetHistory, saveCachedAssetHistory } from './assetCache';
 import { AssetUploadError } from './assetUploadError';
 import { assetUploadMessage, type AssetUploadSummary } from '../i18n/assetUploadMessages';
@@ -269,11 +270,25 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
   }, [active, routeId, routeVersion, onAssetRoute, onError, clearPreview, selectVersion, missingVersion]);
   const knownConversations = useRef<AssetChatSummary[]>(initialHistory?.conversations ?? []);
   knownConversations.current = conversations;
+  useEffect(() => subscribePrivateCacheInvalidation(() => {
+    knownJobs.current = [];
+    knownConversations.current = [];
+    jobsHydrated.current = false;
+    firstJobsPollFailed.current = false;
+    setJobs([]);
+    setConversations([]);
+    setHistoryError(undefined);
+    setHistoryLoading(true);
+    setHistoryRetry(value => value + 1);
+    clearPreview();
+  }), [clearPreview]);
   useVisibilityPolling(
     async signal => {
+      const epoch = getPrivateCacheEpoch();
+      const isCurrent = () => !signal.aborted && epoch === getPrivateCacheEpoch();
       try {
         const [jobResult, chatResult] = await Promise.allSettled([assetRequest<{ jobs: GenerationJob[] }>({ action: 'jobs' }), cloudWeb ? Promise.resolve({ conversations: [] as AssetChatSummary[] }) : gatewayRequest<{ conversations: AssetChatSummary[] }>('assets/conversations')]);
-        if (signal.aborted) return;
+        if (!isCurrent()) return;
         let latestConversations = knownConversations.current;
         if (!cloudWeb && chatResult.status === 'fulfilled' && Array.isArray(chatResult.value?.conversations)) {
           latestConversations = chatResult.value.conversations;
@@ -315,9 +330,9 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
           conversations: latestConversations,
         });
       } catch {
-        if (!signal.aborted) setHistoryError('Could not load task history');
+        if (isCurrent()) setHistoryError('Could not load task history');
       } finally {
-        if (!signal.aborted) setHistoryLoading(false);
+        if (isCurrent()) setHistoryLoading(false);
       }
     },
     { enabled: active && !hostedGuest, intervalMs: 2500, immediate: true, resetKey: historyRetry },
