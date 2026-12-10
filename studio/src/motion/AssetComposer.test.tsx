@@ -8,15 +8,18 @@ import { loadReportingTransport } from './reporting';
 import { validProperties, uuid } from '../../../tracking/core';
 import { studioEvents } from '../../../tracking/events';
 import { AssetComposer, type AssetDraft } from './AssetComposer';
-import { setCachedCloudDisklessMode } from '../utils/cloudRuntime';
+import { setCachedCloudDisklessMode, setCloudAuthHint } from '../utils/cloudRuntime';
 import { setCloudFeatureOverridesForTest } from '../utils/cloudFeatures';
+import { resetAccountSummaryCacheForTest } from './AccountSettings';
+import { clearGuestStudioAutoSubmit, clearPersistedStudioDraft, hasPendingGuestStudioAutoSubmit, readPersistedStudioDrafts } from './authRecoveryStore';
+import { subscribeEntitlementModal } from './entitlementModalBus';
 import type { Model, ProviderState } from '../../../shared/gateway';
 import { defaultCapabilities, type CapabilityDefinition } from '../../../shared/capability-registry';
 const { generate, loadGateway, gatewayRequest, chrome, translate } = vi.hoisted(() => ({
   generate: vi.fn(), loadGateway: vi.fn(), gatewayRequest: vi.fn(), translate: vi.fn((text: string, _values?: Record<string, unknown>) => text),
   chrome: { openModelSettings: vi.fn(), openProviderSettings: vi.fn(), openAccountSettings: vi.fn(), openSubscriptionSettings: vi.fn() },
 }));
-vi.mock('./tracking', () => ({ trackMotion: vi.fn(async () => 'queued') }));
+vi.mock('./tracking', async importOriginal => ({ ...await importOriginal<typeof import('./tracking')>(), trackMotion: vi.fn(async () => 'queued') }));
 vi.mock('./assetClient', () => ({ assetRequest: generate }));
 vi.mock('./gatewayClient', () => ({ loadGateway, gatewayRequest, invalidateGatewayCache: vi.fn() }));
 vi.mock('./AssetConversation', () => ({ AssetConversation: () => null }));
@@ -2813,20 +2816,13 @@ it('swaps first and end frames, shows @1/@2 reference indices, and filters video
   const indices = [...container.querySelectorAll('.om-video-ref-index')].map(node => node.textContent);
   expect(indices).toEqual(['@1', '@2']);
 
-  // Model picker displays capability tags and filters to end-frame models only.
+  // Model picker lists models cleanly without capability filter pills or secondary capability tags.
   const modelTrigger = container.querySelector<HTMLButtonElement>('.om-hero-model-trigger')!;
   await act(async () => modelTrigger.click());
-  const capTags = [...document.querySelectorAll('.om-picker-cap-tag')].map(node => node.textContent);
-  expect(capTags).toContain('First & end frames');
-  expect(capTags).toContain('Audio');
-  expect(capTags).toContain('4–5s');
-  const filterBtns = [...document.querySelectorAll<HTMLButtonElement>('.om-picker-cap-filter')];
-  const endFrameFilter = filterBtns.find(btn => btn.textContent === 'First & end frames')!;
-  expect(endFrameFilter).not.toBeNull();
-  await act(async () => endFrameFilter.click());
-  const filteredOptions = [...document.querySelectorAll<HTMLButtonElement>('.om-picker-option[role="option"]')].map(node => node.textContent ?? '');
-  expect(filteredOptions).toHaveLength(1);
-  expect(filteredOptions[0]).toContain('Magi-2');
+  expect(document.querySelectorAll('.om-picker-cap-filter')).toHaveLength(0);
+  expect(document.querySelectorAll('.om-picker-cap-tag')).toHaveLength(0);
+  const optionNames = [...document.querySelectorAll<HTMLButtonElement>('.om-picker-option[role="option"] strong')].map(node => node.textContent);
+  expect(optionNames).toEqual(['Magi-2', 'Wan 2.7']);
 });
 
 it('hides Provider picker on unified cloud gateway and dispatches parallel batch jobs for image and video studios', async () => {
@@ -3000,17 +2996,16 @@ it('passes frames upload target on drop and paste in video frames mode and submi
   expect(onUploadFiles).toHaveBeenCalledWith([imgA, imgB], 'drop', { mode: 'frames', supportsEndFrame: true });
 
   onUploadFiles.mockClear();
-  const pasted = new File(['clip'], 'clip.png', { type: 'image/png' });
   const pasteEvent = new Event('paste', { bubbles: true, cancelable: true });
   Object.defineProperty(pasteEvent, 'clipboardData', {
     value: {
       getData: () => '',
-      items: [{ kind: 'file', type: 'image/png', getAsFile: () => pasted }],
-      files: [pasted],
+      items: [imgA, imgB].map(file => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+      files: [imgA, imgB],
     },
   });
   await act(async () => document.body.dispatchEvent(pasteEvent));
-  expect(onUploadFiles).toHaveBeenCalledWith([pasted], 'paste', { mode: 'frames', supportsEndFrame: true });
+  expect(onUploadFiles).toHaveBeenCalledWith([imgA, imgB], 'paste', { mode: 'frames', supportsEndFrame: true });
 
   // Once both frames are attached, dragging signals drop-blocked and submit sends both roles.
   generate.mockResolvedValueOnce({ job: { id: 'frames-job-1' } });
@@ -3127,7 +3122,20 @@ it('omits empty dock above-tray for signed-out cloud guests and supports collaps
     guestPreview: true,
   };
 
-  // Signed-out cloud guest with unavailable provider must not render an empty above-tray bar.
+  const lockedSignedInStudio = {
+    ...guestStudio,
+    guestPreview: false,
+  };
+  const unlockedStudio = {
+    ...guestStudio,
+    guestPreview: false,
+    catalog: {
+      catalog: { models: [flare], mode: 'opendesign' as const, status: { routes: {}, providers: [unifiedCloudProvider], agents: [], capabilities: [] } },
+      failed: false, retry: vi.fn(),
+    },
+  };
+
+  // Signed-out cloud guest with unavailable provider must not render an empty above-tray bar or eyebrow overlap in dock mode.
   await act(async () => root.render(<AssetComposer
     {...props}
     dockHeader={<div className="om-dock-scene-tabs">Scenes</div>}
@@ -3138,7 +3146,37 @@ it('omits empty dock above-tray for signed-out cloud guests and supports collaps
     studio={guestStudio}
   />));
   expect(container.querySelector('.om-dock-above-tray')).toBeNull();
+  expect(container.querySelector('.om-dock-model-slot')).not.toBeNull();
+  expect(container.querySelector('.om-dock-model-slot .om-eyebrow')).toBeNull();
   expect(container.querySelector('.om-dock-bottom-bar .om-dock-actions .om-creation-submit-button')).not.toBeNull();
+
+  // Unlocked unified cloud plan mounts no empty above-tray when notices and references are absent.
+  await act(async () => root.render(<AssetComposer
+    {...props}
+    dockHeader={<div className="om-dock-scene-tabs">Scenes</div>}
+    canCollapseDock
+    dockCollapsed={false}
+    onDockCollapsedChange={onDockCollapsedChange}
+    draft={{ modality: 'image', prompt: 'Emerald monolith', references: [] }}
+    studio={unlockedStudio}
+  />));
+  expect(container.querySelector('.om-dock-above-tray')).toBeNull();
+  expect(container.querySelector('.om-dock-model-slot')).not.toBeNull();
+  expect(container.querySelector('.om-dock-bottom-bar .om-dock-actions .om-creation-submit-button')).not.toBeNull();
+
+  // Locked signed-in unified cloud plan lifts StudioFreeGateCard into the full-width above-tray (never squished into .om-dock-model-slot).
+  await act(async () => root.render(<AssetComposer
+    {...props}
+    dockHeader={<div className="om-dock-scene-tabs">Scenes</div>}
+    canCollapseDock
+    dockCollapsed={false}
+    onDockCollapsedChange={onDockCollapsedChange}
+    draft={{ modality: 'image', prompt: 'Emerald monolith', references: [] }}
+    studio={lockedSignedInStudio}
+  />));
+  expect(container.querySelector('.om-dock-above-tray [data-testid="studio-free-gate"]')).not.toBeNull();
+  expect(container.querySelector('.om-dock-model-slot')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>('.om-dock-bottom-bar .om-dock-actions .om-creation-submit-button')?.disabled).toBe(true);
 
   // Clicking the collapse button requests collapsing the dock.
   const collapseBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Collapse composer"]')!;
@@ -3173,17 +3211,20 @@ it.each([
   ['active', true, undefined],
   ['none', false, 'No active signup gift remains.'],
   ['expired', false, 'Your signup gift has expired.'],
-  ['unknown', false, 'Signup gift status is unavailable.'],
+  ['unknown', true, undefined],
+  ['billing-unavailable', true, undefined],
   ['not-covered', false, 'This signup gift does not cover Nano Banana 3 Lite.'],
-] as const)('uses the scoped live NB3 Lite model for a Free hub draft only when the gift is %s', async (state, runnable, message) => {
+] as const)('handles a scoped live NB3 Lite model for a Free hub draft with gift state %s', async (state, runnable, message) => {
   const { mediaEditorDestination } = await import('./creativeStudios');
   const { buildOpenDesignPreviewModels } = await import('../../../shared/opendesign-preview-catalog');
   const preview = buildOpenDesignPreviewModels().find(candidate => candidate.modelId === 'nano-banana-3-lite')!;
-  const lite: Model = { ...preview, source: 'live' };
+  const lite: Model = { ...preview, source: 'live', supportsImageReference: true, maxInputImages: 5 };
   const provider: ProviderState = {
-    ...unifiedCloudProvider, plan: 'free', mediaEntitlement: 'not-included',
-    signupGrantState: state === 'not-covered' ? 'active' : state, signupGrantCoversLite: state !== 'not-covered', signupGrantExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
-    entitledModelIds: runnable ? [lite.id] : [],
+    ...unifiedCloudProvider, plan: state === 'billing-unavailable' ? undefined : 'free',
+    mediaEntitlement: state === 'billing-unavailable' ? 'unknown' : 'not-included',
+    signupGrantState: state === 'not-covered' ? 'active' : state === 'billing-unavailable' ? 'unknown' : state,
+    ...(state === 'active' || state === 'not-covered' ? { signupGrantCoversLite: state === 'active', signupGrantExpiresAt: new Date(Date.now() + 3600_000).toISOString() } : {}),
+    entitledModelIds: state === 'active' ? [lite.id] : [],
   };
   const draft: AssetDraft = { modality: 'image', prompt: 'A glass orchid', preferredModel: 'hub:nano-banana-3', references: [], shotPreferences: { aspect: '4:3' } };
   generate.mockResolvedValue({ job: { id: 'nb3-job' } });
@@ -3195,6 +3236,10 @@ it.each([
   const submit = container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!;
   expect(submit.disabled).toBe(!runnable);
   if (message) expect(container.textContent).toContain(message);
+  else {
+    expect(container.textContent).not.toContain('Signup gift status is unavailable.');
+    expect(container.textContent).not.toContain('Sync models');
+  }
   await act(async () => submit.click());
   if (runnable) {
     expect(generate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: lite.id, prompt: 'A glass orchid' }));
@@ -3205,20 +3250,50 @@ it.each([
   } else expect(generate).not.toHaveBeenCalled();
 });
 
-it('consumes a restored NB3 hub auto-submit once, after its live signup gift is confirmed', async () => {
+it('explains unavailable NB3 Lite without a gift warning or sync action when the authenticated catalog contains only a preview', async () => {
+  const { mediaEditorDestination } = await import('./creativeStudios');
+  const { buildOpenDesignPreviewModels } = await import('../../../shared/opendesign-preview-catalog');
+  const preview = buildOpenDesignPreviewModels().find(candidate => candidate.modelId === 'nano-banana-3-lite')!;
+  const provider: ProviderState = {
+    ...unifiedCloudProvider, available: false, plan: 'free', mediaEntitlement: 'not-included',
+    signupGrantState: 'unknown', entitledModelIds: [],
+  };
+  await act(async () => root.render(<AssetComposer {...props}
+    draft={{ modality: 'image', model: preview.id, prompt: 'A glass orchid', references: [] }}
+    studio={{
+      catalog: { catalog: { models: [preview], mode: 'opendesign', status: { routes: {}, providers: [provider], agents: [], capabilities: [] } }, failed: false, retry: vi.fn() },
+      chooseModel: vi.fn(), remember: vi.fn(), destination: mediaEditorDestination('text-to-image'),
+    }}
+  />));
+  expect(container.textContent).toContain('Nano Banana 3 Lite is not currently available for this workspace.');
+  expect(container.textContent).not.toContain('Signup gift status is unavailable.');
+  expect(container.textContent).not.toContain('Sync models');
+  const submit = container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!;
+  expect(submit.disabled).toBe(true);
+  await act(async () => submit.click());
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it.each(['active', 'unknown', 'billing-unavailable', 'billing-unavailable-pinned-flagship'] as const)('handles a restored NB3 hub auto-submit when the live gift is %s', async grantState => {
   const { armGuestStudioAutoSubmit, clearGuestStudioAutoSubmit } = await import('./authRecoveryStore');
   const { mediaEditorDestination } = await import('./creativeStudios');
   const { buildOpenDesignPreviewModels } = await import('../../../shared/opendesign-preview-catalog');
   const preview = buildOpenDesignPreviewModels().find(candidate => candidate.modelId === 'nano-banana-3-lite')!;
   const lite: Model = { ...preview, source: 'live' };
+  const flagship: Model = { ...lite, id: 'opendesign:nano-banana-3', modelId: 'nano-banana-3', label: 'Nano Banana 3' };
+  const billingUnavailable = grantState.startsWith('billing-unavailable');
+  const pinnedFlagship = grantState === 'billing-unavailable-pinned-flagship';
   const provider: ProviderState = {
-    ...unifiedCloudProvider, plan: 'free', mediaEntitlement: 'not-included',
-    signupGrantState: 'active', signupGrantExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
-    entitledModelIds: [lite.id],
+    ...unifiedCloudProvider, plan: billingUnavailable ? undefined : 'free',
+    mediaEntitlement: billingUnavailable ? 'unknown' : 'not-included',
+    signupGrantState: grantState === 'active' ? 'active' : 'unknown',
+    ...(grantState === 'active' ? { signupGrantExpiresAt: new Date(Date.now() + 3600_000).toISOString() } : {}),
+    entitledModelIds: grantState === 'active' ? [lite.id] : billingUnavailable ? [flagship.id] : [],
   };
   const draftKey = 'nb3-test-draft';
   const restoredDraft: AssetDraft = {
     modality: 'image', prompt: 'Restored guest idea', preferredModel: 'hub:nano-banana-3',
+    ...(pinnedFlagship ? { model: flagship.id } : {}),
     references: [], parameters: { aspect_ratio: '3:2', resolution: '1K', quality: 'low' },
   };
   const renderCatalog = (models: Model[], providers: ProviderState[]) => root.render(<AssetComposer {...props} draft={restoredDraft} studio={{
@@ -3231,15 +3306,430 @@ it('consumes a restored NB3 hub auto-submit once, after its live signup gift is 
     // Public preview cannot submit, despite having the same ID and complete parameter controls.
     await act(async () => renderCatalog([preview], []));
     expect(generate).not.toHaveBeenCalled();
-    await act(async () => renderCatalog([lite], [provider]));
-    expect(generate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: 'generate', model: lite.id, prompt: restoredDraft.prompt }));
-    const parameters = generate.mock.calls[0][0].parameters;
-    expect(JSON.stringify(parameters)).toContain('3:2');
-    expect(JSON.stringify(parameters)).toContain('1K');
-    expect(parameters).not.toHaveProperty('quality');
-    await act(async () => renderCatalog([lite], [provider]));
+    await act(async () => renderCatalog([flagship, lite], [provider]));
+    if (grantState !== 'active') {
+      expect(generate).not.toHaveBeenCalled();
+      await act(async () => container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.click());
+    }
+    expect(generate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action: 'generate', model: pinnedFlagship ? flagship.id : lite.id, prompt: restoredDraft.prompt }));
+    if (!pinnedFlagship) {
+      const parameters = generate.mock.calls[0][0].parameters;
+      expect(JSON.stringify(parameters)).toContain('3:2');
+      expect(JSON.stringify(parameters)).toContain('1K');
+      expect(parameters).not.toHaveProperty('quality');
+    }
+    await act(async () => renderCatalog([flagship, lite], [provider]));
     expect(generate).toHaveBeenCalledTimes(1);
   } finally {
     clearGuestStudioAutoSubmit(draftKey);
+  }
+});
+
+it('signs in a known cloud guest directly before account resolves, preserves preview parameters and batch count across reload, disarms on guest back-navigation, and skips auto-submit when required references are missing', async () => {
+  const { mediaEditorDestination } = await import('./creativeStudios');
+  const flare: Model = {
+    id: 'opendesign:gpt-image-2.6-flare', provider: 'opendesign', modelId: 'gpt-image-2.6-flare',
+    label: 'GPT Image 2.6 Flare', modality: 'image', mode: 'text-to-image', source: 'live',
+    generationOptions: {
+      delivery: 'provider',
+      fields: [
+        { key: 'quality', label: 'Quality', kind: 'choice', default: 'medium', choices: [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }] },
+      ],
+    },
+  };
+  const draftKey = 'design/text-to-image';
+  const removeBgDraftKey = 'design/remove-background';
+  const prompt = 'Sunlit ceramic studio';
+  const assign = vi.spyOn(location, 'assign').mockImplementation(() => {});
+  const modal = vi.fn();
+  const unsubscribe = subscribeEntitlementModal(modal);
+  generate.mockResolvedValue({ job: { id: 'resumed-job' } });
+  setCachedCloudDisklessMode(true);
+  resetAccountSummaryCacheForTest();
+  setCloudAuthHint('guest');
+  gatewayRequest.mockImplementation(() => new Promise(() => {}));
+  try {
+    const knownGuestStudio = {
+      catalog: {
+        catalog: { models: [flare], mode: 'opendesign' as const, status: { routes: {}, providers: [{ ...unifiedCloudProvider, available: false }], agents: [], capabilities: [] } },
+        failed: false, retry: vi.fn(),
+      },
+      chooseModel: vi.fn(), remember: vi.fn(),
+      destination: mediaEditorDestination('text-to-image', flare.id),
+      draftKey,
+      guestPreview: false,
+    };
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{ modality: 'image', prompt, parameters: { quality: 'high' }, batchCount: 2, references: [] }}
+      studio={knownGuestStudio}
+    />));
+    const submitButton = container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!;
+    expect(submitButton.disabled).toBe(false);
+    await act(async () => submitButton.click());
+
+    expect(assign).toHaveBeenCalledOnce();
+    expect(submitButton.disabled).toBe(true);
+    await act(async () => submitButton.click());
+    expect(assign).toHaveBeenCalledOnce();
+    const loginUrl = new URL(String(assign.mock.calls[0]![0]), location.origin);
+    expect(loginUrl.pathname).toBe('/auth/login');
+    expect(loginUrl.searchParams.get('hook_id')).toBe('onboarding_signin');
+    expect(loginUrl.searchParams.get('studio')).toBe('design');
+    expect(loginUrl.searchParams.get('work_type')).toBe('design');
+    expect(modal).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+    const persisted = readPersistedStudioDrafts<AssetDraft>()[draftKey]!;
+    expect(persisted.prompt).toBe(prompt);
+    expect(persisted.model).toBeUndefined();
+    expect(persisted.parameters).toEqual({ quality: 'high' });
+    expect(persisted.batchCount).toBe(2);
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(true);
+
+    // Simulating Browser Back as a fresh guest mount disarms auto-submit while keeping the saved draft.
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={persisted}
+      studio={knownGuestStudio}
+    />));
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(false);
+    expect(readPersistedStudioDrafts<AssetDraft>()[draftKey]?.prompt).toBe(prompt);
+
+    // Reference-required scene without attached images signs in directly without arming auto-submit.
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{ modality: 'image', prompt: '', references: [] }}
+      studio={{
+        ...knownGuestStudio,
+        destination: mediaEditorDestination('remove-background', flare.id),
+        draftKey: removeBgDraftKey,
+      }}
+    />));
+    await act(async () => container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.click());
+    expect(assign).toHaveBeenCalledTimes(2);
+    expect(hasPendingGuestStudioAutoSubmit(removeBgDraftKey)).toBe(false);
+
+    // Clicking Generate again on text-to-image, unmounting, and remounting signed in auto-submits with exact parameters and batchCount=2.
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{ modality: 'image', prompt, parameters: { quality: 'high' }, batchCount: 2, references: [] }}
+      studio={knownGuestStudio}
+    />));
+    await act(async () => container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.click());
+    expect(assign).toHaveBeenCalledTimes(3);
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(true);
+    const reloadedDraft = readPersistedStudioDrafts<AssetDraft>()[draftKey]!;
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    gatewayRequest.mockImplementation(async (route: string) =>
+      route === 'account/summary' ? { authenticated: true, state: 'signed-in', plan: 'plus' } : undefined);
+    resetAccountSummaryCacheForTest();
+    setCloudAuthHint('authenticated');
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={reloadedDraft}
+      studio={{
+        ...knownGuestStudio,
+        catalog: {
+          catalog: { models: [flare], mode: 'opendesign' as const, status: { routes: {}, providers: [unifiedCloudProvider], agents: [], capabilities: [] } },
+          failed: false, retry: vi.fn(),
+        },
+      }}
+    />));
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(generate).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      action: 'generate',
+      modality: 'image',
+      prompt,
+      model: flare.id,
+      parameters: { quality: 'high' },
+    }));
+    expect(generate).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      action: 'generate',
+      modality: 'image',
+      prompt,
+      model: flare.id,
+      parameters: { quality: 'high' },
+    }));
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(false);
+
+    // Switching scenes or navigating away in the SPA after an aborted redirect disarms auto-submit while preserving the draft.
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    resetAccountSummaryCacheForTest();
+    setCloudAuthHint('guest');
+    gatewayRequest.mockImplementation(() => new Promise(() => {}));
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{ modality: 'image', prompt, parameters: { quality: 'high' }, batchCount: 2, references: [] }}
+      studio={knownGuestStudio}
+    />));
+    await act(async () => container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.click());
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(true);
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      active={false}
+      draft={{ modality: 'image', prompt, parameters: { quality: 'high' }, batchCount: 2, references: [] }}
+      studio={knownGuestStudio}
+    />));
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(false);
+    expect(readPersistedStudioDrafts<AssetDraft>()[draftKey]?.prompt).toBe(prompt);
+
+    // Settings-only guest draft (empty prompt, custom quality + batchCount) is persisted without arming auto-submit.
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    clearPersistedStudioDraft(draftKey);
+    resetAccountSummaryCacheForTest();
+    setCloudAuthHint('guest');
+    gatewayRequest.mockImplementation(() => new Promise(() => {}));
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{ modality: 'image', prompt: '', parameters: { quality: 'high' }, batchCount: 2, references: [] }}
+      studio={knownGuestStudio}
+    />));
+    await act(async () => container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.click());
+    expect(readPersistedStudioDrafts<AssetDraft>()[draftKey]).toMatchObject({
+      prompt: '',
+      parameters: { quality: 'high' },
+      batchCount: 2,
+    });
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(false);
+  } finally {
+    assign.mockRestore();
+    unsubscribe();
+    clearGuestStudioAutoSubmit();
+    clearPersistedStudioDraft(draftKey);
+    clearPersistedStudioDraft(removeBgDraftKey);
+    setCloudAuthHint(null);
+    setCachedCloudDisklessMode(null);
+    resetAccountSummaryCacheForTest();
+  }
+});
+
+it('persists and auto-submits a cloud library AI Create draft after direct sign-in', async () => {
+  const prompt = 'Retro pixel sword icon';
+  const assign = vi.spyOn(location, 'assign').mockImplementation(() => {});
+  const modal = vi.fn();
+  const unsubscribe = subscribeEntitlementModal(modal);
+  generate.mockResolvedValue({ job: { id: 'assets-resumed-job' } });
+  setCachedCloudDisklessMode(true);
+  resetAccountSummaryCacheForTest();
+  setCloudAuthHint('guest');
+  gatewayRequest.mockImplementation(() => new Promise(() => {}));
+  try {
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{ modality: 'image', prompt, references: [] }}
+    />));
+    await act(async () => container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.click());
+    expect(assign).toHaveBeenCalledOnce();
+    expect(modal).not.toHaveBeenCalled();
+    const persisted = readPersistedStudioDrafts<AssetDraft>()['assets/create']!;
+    expect(persisted.prompt).toBe(prompt);
+    expect(hasPendingGuestStudioAutoSubmit('assets/create')).toBe(true);
+
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    gatewayRequest.mockImplementation(async (route: string) =>
+      route === 'account/summary' ? { authenticated: true, state: 'signed-in', plan: 'plus' } : undefined);
+    resetAccountSummaryCacheForTest();
+    setCloudAuthHint('authenticated');
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={persisted}
+    />));
+    expect(generate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      action: 'generate',
+      modality: 'image',
+      prompt,
+      model: model.id,
+    }));
+    expect(hasPendingGuestStudioAutoSubmit('assets/create')).toBe(false);
+  } finally {
+    assign.mockRestore();
+    unsubscribe();
+    clearGuestStudioAutoSubmit();
+    clearPersistedStudioDraft('assets/create');
+    setCloudAuthHint(null);
+    setCachedCloudDisklessMode(null);
+    resetAccountSummaryCacheForTest();
+  }
+});
+
+it('keeps NB3 hub model unpinned and single-image when a cloud guest signs in directly', async () => {
+  const { mediaEditorDestination } = await import('./creativeStudios');
+  const { buildOpenDesignPreviewModels } = await import('../../../shared/opendesign-preview-catalog');
+  const preview = buildOpenDesignPreviewModels().find(candidate => candidate.modelId === 'nano-banana-3-lite')!;
+  const draftKey = 'design/nb3-hub-guest';
+  const prompt = 'Glass banana sculpture';
+  const assign = vi.spyOn(location, 'assign').mockImplementation(() => {});
+  const modal = vi.fn();
+  const unsubscribe = subscribeEntitlementModal(modal);
+  setCachedCloudDisklessMode(true);
+  resetAccountSummaryCacheForTest();
+  setCloudAuthHint('guest');
+  gatewayRequest.mockImplementation(() => new Promise(() => {}));
+  try {
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{
+        modality: 'image',
+        prompt,
+        preferredModel: 'hub:nano-banana-3',
+        parameters: { aspect_ratio: '3:2', resolution: '1K' },
+        batchCount: 2,
+        references: [],
+      }}
+      studio={{
+        draftKey,
+        guestPreview: true,
+        catalog: { catalog: { models: [preview], mode: 'opendesign', status: { routes: {}, providers: [], agents: [], capabilities: [] } }, failed: false, retry: vi.fn() },
+        chooseModel: vi.fn(),
+        remember: vi.fn(),
+        destination: mediaEditorDestination('text-to-image'),
+      }}
+    />));
+    await act(async () => container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.click());
+    expect(assign).toHaveBeenCalledOnce();
+    expect(modal).not.toHaveBeenCalled();
+    const persisted = readPersistedStudioDrafts<AssetDraft>()[draftKey]!;
+    expect(persisted.preferredModel).toBe('hub:nano-banana-3');
+    expect(persisted.model).toBeUndefined();
+    expect(persisted.parameters).toEqual({ aspect_ratio: '3:2', resolution: '1K' });
+    expect(persisted.batchCount).toBeUndefined();
+    expect(hasPendingGuestStudioAutoSubmit(draftKey)).toBe(true);
+  } finally {
+    assign.mockRestore();
+    unsubscribe();
+    clearGuestStudioAutoSubmit();
+    clearPersistedStudioDraft(draftKey);
+    setCloudAuthHint(null);
+    setCachedCloudDisklessMode(null);
+    resetAccountSummaryCacheForTest();
+  }
+});
+
+it('opens MonetizationGateModal when a parallel batch submission hits a partial concurrency limit error', async () => {
+  const { closeMonetizationGate, getMonetizationGateSnapshot } = await import('./monetization/monetizationGateBus');
+  const { mediaEditorDestination } = await import('./creativeStudios');
+  closeMonetizationGate();
+  const flare: Model = {
+    id: 'opendesign:gpt-image-2.6-flare',
+    provider: 'opendesign',
+    modelId: 'gpt-image-2.6-flare',
+    label: 'GPT Image 2.6 Flare',
+    modality: 'image',
+    mode: 'text-to-image',
+    source: 'live',
+  };
+  const cloudProvider: ProviderState = {
+    id: 'opendesign',
+    label: 'OpenDesign',
+    available: true,
+    credentialSource: 'environment',
+  };
+  let callIndex = 0;
+  generate.mockReset();
+  generate.mockImplementation(async () => {
+    callIndex++;
+    if (callIndex === 1) return { job: { id: 'job-batch-ok', status: 'queued', modality: 'image', model: flare.id, prompt: 'Neon glass', createdAt: 10 } };
+    if (callIndex === 2) throw Object.assign(new Error('Upstream gateway temporarily unavailable'), { status: 503 });
+    throw Object.assign(new Error('Too many concurrent tasks for your plan'), { status: 429, code: 'CONCURRENCY_LIMIT_EXCEEDED' });
+  });
+  const onCreated = vi.fn();
+  const onError = vi.fn();
+  await act(async () => root.render(<AssetComposer
+    {...props}
+    onCreated={onCreated}
+    onError={onError}
+    draft={{ modality: 'image', prompt: 'Neon glass', references: [] }}
+    studio={{
+      catalog: { catalog: { models: [flare], status: { routes: {}, providers: [cloudProvider], agents: [], capabilities: [] } }, failed: false, retry: vi.fn() },
+      chooseModel: vi.fn(),
+      remember: vi.fn(),
+      destination: mediaEditorDestination('text-to-image', flare.id),
+    }}
+  />));
+  const imageBatch = container.querySelector('.om-dock-stepper[aria-label="Batch size"]')!;
+  expect(imageBatch).not.toBeNull();
+  await act(async () => imageBatch.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!.click());
+  await act(async () => imageBatch.querySelector<HTMLButtonElement>('button[aria-label="Next"]')!.click());
+  const submitBtn = container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!;
+  await act(async () => submitBtn.click());
+  expect(onCreated).toHaveBeenCalledTimes(1);
+  expect(getMonetizationGateSnapshot()?.kind).toBe('concurrency');
+  expect(onError).not.toHaveBeenCalled();
+  closeMonetizationGate();
+});
+
+it('keeps the Video Hero card, Reference/Frames tabs, and hides Provider for cloud guests and Free video plans', async () => {
+  const { mediaEditorDestination } = await import('./creativeStudios');
+  const { buildOpenDesignPreviewModels } = await import('../../../shared/opendesign-preview-catalog');
+  const previewModels = buildOpenDesignPreviewModels();
+  const seedance = previewModels.find(candidate => candidate.modelId === 'doubao-seedance-2-5-260628')!;
+  setCachedCloudDisklessMode(true);
+  try {
+    // 1. Signed-out cloud guest on text-to-video keeps the full Video Hero card, Reference/Frames section, and hides Provider.
+    await act(async () => root.render(<AssetComposer
+      {...props}
+      draft={{ modality: 'video', prompt: '', references: [] }}
+      studio={{
+        catalog: { catalog: { models: previewModels, mode: 'opendesign', status: { routes: {}, providers: [], agents: [], capabilities: [] } }, failed: false, retry: vi.fn() },
+        chooseModel: vi.fn(),
+        remember: vi.fn(),
+        destination: mediaEditorDestination('text-to-video'),
+        guestPreview: true,
+      }}
+    />));
+    expect(container.querySelector('.om-hero-model-card')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Generation model"]')?.textContent).toContain(seedance.label);
+    expect(container.querySelector('button[aria-label="Provider"]')).toBeNull();
+    expect(container.querySelector('.om-video-media-card')).not.toBeNull();
+    expect(container.textContent).toContain('Reference media');
+    expect(container.textContent).toContain('First & end frames');
+
+    // 2. Signed-in Free plan on text-to-video keeps Reference/Frames alongside StudioFreeGateCard and hides Provider.
+    setCachedCloudDisklessMode(null);
+    const freeProvider: ProviderState = { ...unifiedCloudProvider, available: false, plan: 'free', mediaEntitlement: 'not-included' };
+    await act(async () => root.render(<AssetComposer
+      key="free-video"
+      {...props}
+      draft={{ modality: 'video', prompt: '', references: [] }}
+      studio={{
+        catalog: { catalog: { models: previewModels, mode: 'opendesign', status: { routes: {}, providers: [freeProvider], agents: [], capabilities: [] } }, failed: false, retry: vi.fn() },
+        chooseModel: vi.fn(),
+        remember: vi.fn(),
+        destination: mediaEditorDestination('text-to-video'),
+        guestPreview: false,
+      }}
+    />));
+    expect(container.querySelector('[data-testid="studio-free-gate"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Provider"]')).toBeNull();
+    expect(container.querySelector('.om-video-media-card')).not.toBeNull();
+
+    // 3. Arriving on text-to-video with a first_frame reference keeps the First & end frames tab selected on mount.
+    const liveSeedance: Model = { ...seedance, source: 'live' };
+    await act(async () => root.render(<AssetComposer
+      key="t2v-first-frame"
+      {...props}
+      draft={{ modality: 'video', prompt: '', references: [{ reference: { assetId: 'img-1', versionId: 'v1', role: 'first_frame' }, name: 'Frame 1' }] }}
+      studio={{
+        catalog: { catalog: { models: [liveSeedance], mode: 'opendesign', status: { routes: {}, providers: [unifiedCloudProvider], agents: [], capabilities: [] } }, failed: false, retry: vi.fn() },
+        chooseModel: vi.fn(),
+        remember: vi.fn(),
+        destination: mediaEditorDestination('text-to-video', liveSeedance.id),
+      }}
+    />));
+    const frameTabs = [...container.querySelectorAll<HTMLButtonElement>('.om-video-mode-tabs button')];
+    expect(frameTabs.find(button => button.textContent?.includes('First & end frames'))?.getAttribute('aria-pressed')).toBe('true');
+  } finally {
+    setCachedCloudDisklessMode(null);
   }
 });

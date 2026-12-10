@@ -14,8 +14,9 @@ import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
 import { markOdSilentSignInResolved, resetOdSilentSignInAfterSignIn, startOdSilentSignInIfEligible } from './odSilentSignIn';
 import { suppressOneTapAfterConfirmedLogout } from './googleOneTap';
 import { markAuthenticatedSession } from './authRecoveryStore';
-import { clearPrivateSwrCache, getPrivateSwrIdentity, setPrivateSwrIdentity } from './swrCache';
+import { clearPrivateSwrCache, getPrivateSwrIdentity, setPrivateSwrIdentity, subscribeRemoteAccountChange } from './swrCache';
 import { resetMotionTrackingIdentity } from './trackingIdentity';
+import { trackV2ElementViewed } from './trackingV2';
 import { startAccountLogin } from './accountLogin';
 export { buildLoginUrl } from './accountLogin';
 import { Button } from 'open-design-ui/button';
@@ -278,7 +279,10 @@ function GuideOffer({ callout = false }: { callout?: boolean }) {
 /** Sign-in benefits shown in the OpenDesign provider settings. */
 export function SignInGuide({ action }: { action: ReactNode }) {
   const { t } = useI18n();
-  useEffect(() => { tracking.reportEntitlementGateView('settings', 'settings_signin'); }, []);
+  useEffect(() => {
+    trackV2ElementViewed({ page: 'account', area: 'entitlement_gate', element: 'gate', hook_id: 'settings_signin' });
+    tracking.reportEntitlementGateView('settings', 'settings_signin');
+  }, []);
   return <section className="om-card om-plan-guide" data-guide="sign-in">
     <div className="om-plan-guide-head"><h2 className="om-title">{t('Sign in to start multimodal generation')}</h2><span className="om-badge">{t('Plus and above')}</span></div>
     <p className="om-muted" data-quiet>{t('Sign in, then upgrade to Plus to generate 3D assets, game art, SFX, voiceovers, and video right in OpenGame. No API keys to set up.')}</p>
@@ -334,7 +338,10 @@ function SubscriptionGuide({ kind, visit, children }: { kind: 'sign-in' | 'upgra
 /** Free / Go guide shared by the account page and the OpenDesign provider: what upgrading to Plus unlocks. */
 export function UpgradeGuide({ plan, subscription }: UpgradeGuideProps) {
   const { t } = useI18n();
-  useEffect(() => { tracking.reportEntitlementGateView('settings', 'settings_subscription'); }, []);
+  useEffect(() => {
+    trackV2ElementViewed({ page: 'account', area: 'entitlement_gate', element: 'gate', hook_id: 'workspace_upgrade' });
+    tracking.reportEntitlementGateView('settings', 'settings_subscription');
+  }, []);
   return <section className="om-card om-plan-guide" data-guide="upgrade">
     <div className="om-plan-guide-head"><h2 className="om-title om-plan-name">{plan === 'free' ? t('Free plan') : 'Go'}</h2><span className="om-badge">{t('Current plan')}</span></div>
     <p className="om-muted">{t('Upgrade to Plus to generate 3D assets, game art, SFX, music, and video. Pro and Max include them too.')}</p>
@@ -653,6 +660,26 @@ export function markHostedAccountSignedOut(): void {
   publishHostedAccount(DEFAULT_CLOUD_GUEST_ACCOUNT);
 }
 
+subscribeRemoteAccountChange(change => {
+  if (change === 'signed-out') {
+    suppressOneTapAfterConfirmedLogout();
+    markAuthenticatedSession(false);
+    markHostedAccountSignedOut();
+    resetMotionTrackingIdentity();
+  } else if (change === 'scope-cleared') {
+    // A 401 or an identity transition can clear the scope before a verified account
+    // summary arrives. Hide the previous account immediately without opting out of sign-in.
+    markHostedAccountSignedOut();
+  } else {
+    // Reject summary reads that started in the previous tab-local account generation,
+    // including reads pending when the storage event arrives before the React hooks.
+    hostedAccountChange++;
+    invalidateCloudAccountSummary();
+    invalidateCloudBillingSummary();
+    publishHostedAccount(null);
+  }
+});
+
 /**
  * Sign out of the hosted cloud session via `/auth/logout` and clear all client-side
  * session, One Tap / silent sign-in, SWR cache, and tracking identity state.
@@ -663,7 +690,6 @@ export async function signOutHostedAccount(options?: { skipProviderRefresh?: boo
   suppressOneTapAfterConfirmedLogout();
   markAuthenticatedSession(false);
   markHostedAccountSignedOut();
-  clearPrivateSwrCache();
   resetMotionTrackingIdentity();
   if (!options?.skipProviderRefresh) notifyProvidersChanged();
   dispatchCloudSignOutAccountChanged();

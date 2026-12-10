@@ -2,7 +2,7 @@ import { useNb3GiftJobRefresh } from './nb3GiftRefresh';
 import { queueSuperAgentHandoff } from './superAgentHandoff';
 import { type SuperAgentHandoffPayload } from '../../../shared/capability-hub';
 import { AuthRecoveryNotice } from './authRecovery';
-import { clearAuthPendingDraft, currentReturnToPath, hasPreservedUnsavedDraft, matchesAuthReturnPath, readAuthPendingDraft, saveAuthPendingDraft, type AuthPendingDraft } from './authRecoveryStore';
+import { clearAuthPendingDraft, currentReturnToPath, hasPreservedUnsavedDraft, isHomeBriefDraftAction, matchesAuthReturnPath, readAuthPendingDraft, saveAuthPendingDraft, type AuthPendingDraft } from './authRecoveryStore';
 import { buildLoginUrl, useAccountSummary } from './AccountSettings';
 import { ArtifactViewActive } from './ArtifactViewState';
 import { isCloudFeatureEnabled, useCloudFeatureEnabled } from '../utils/cloudFeatures';
@@ -21,7 +21,8 @@ import { rankSearchResults } from '../../../shared/fuzzy-search';
 import type { McpClient } from './mcpClients';
 import { creativeStudios, type CreativeStudio, type TechniqueStudio } from '../../../shared/studio-catalog';
 import type { Modality } from '../../../shared/gateway';
-import { hasStudioHome, scenesForStudio, studioDestination, studioDraftKey, type StudioDestination } from './studioDestinations';
+import { hasStudioHome, mediaEditorDestination, scenesForStudio, studioDestination, studioDraftKey, type StudioDestination } from './studioDestinations';
+import { findMediaShowcaseHubTarget } from './mediaHubTargets';
 import type { AssetDraft } from './AssetComposer';
 import type { SkillParameters } from './skillCatalog';
 import { Component, Suspense, useState, useRef, useCallback, useEffect, useMemo, useTransition, type ReactNode } from 'react';
@@ -53,6 +54,7 @@ import { trackMotion } from './tracking';
 import {
   captureV2AttributionFromLocation,
   isTrackingV2Active,
+  clearV2ActivePageContext,
   onTrackingV2Activated,
   trackV2PageViewed,
 } from './trackingV2';
@@ -190,6 +192,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
   const skillBriefs = useRef(new Map<string, SkillParameters>());
   const studioDrafts = useRef(new Map<string, AssetDraft>());
   const [studioVisit, setStudioVisit] = useState(0);
+  const [communityHubArrival, setCommunityHubArrival] = useState(0);
   const [agentHomeVisit, setAgentHomeVisit] = useState(0);
   const libraryOpen = useRef(libraryRequested);
   const libraryClosed = useRef(onLibraryClose); libraryClosed.current = onLibraryClose;
@@ -520,7 +523,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
   }, [guestMode, onInvalidProject, page.explore, page.motion, page.settings, page.assets, page.studio]);
   const startGuestSignIn = useCallback((intent: GuestSignInIntent) => {
     const returnTo = currentReturnToPath();
-    const draftOnly = intent.action === 'create_game';
+    const draftOnly = isHomeBriefDraftAction(intent.action);
     const persistDraft = () => saveAuthPendingDraft({
       action: intent.action,
       templateId: intent.templateId,
@@ -551,7 +554,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
   }, [cloudWeb]);
   const resumePendingDraft = useCallback(async (draft: AuthPendingDraft): Promise<boolean> => {
     // Home drafts are restored by the original composer, never replayed.
-    if (draft.action === 'create_game') return false;
+    if (isHomeBriefDraftAction(draft.action)) return false;
     if (draft.action === 'game_reaction' || draft.action === 'game_favorite') {
       const GAME_INTERACTION_RESUME_TTL_MS = 5 * 60_000;
       if (Date.now() - draft.savedAt > GAME_INTERACTION_RESUME_TTL_MS) return true;
@@ -883,7 +886,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
       studioDrafts.current.set(key, nextDraft);
       setStudioVisit(number => number + 1);
     }
-    navigatePage({ studio, skill, settings: null, assets: false, skills: false, templates: false, ...lastExplore.current },
+    navigatePage({ studio, skill, studioTab: null, communityHub: null, settings: null, assets: false, skills: false, templates: false, ...lastExplore.current },
       false, fromPage ? 'from-page' : undefined);
   };
   const openStudioFromPage = (studio: StudioDestination, seed?: string | AssetDraft) => openStudio(studio, seed, true);
@@ -917,7 +920,28 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
   const openModel = (modelOverview: string, fromPage = false) =>
     navigatePage({ modelOverview, templates: false, ...lastExplore.current }, false, fromPage ? 'from-page' : undefined);
   const openModelFromPage = (id: string) => openModel(id, true);
-  const openModelHub = (modelHub: string) => navigatePage({ modelHub, templates: false, ...lastExplore.current }, false, 'from-page');
+  const openStandaloneModelHub = (modelHub: string) => {
+    navigatePage({ modelHub, templates: false, ...lastExplore.current }, false, 'from-page');
+  };
+  const openModelHub = (modelHub: string) => {
+    const mediaTarget = findMediaShowcaseHubTarget(modelHub);
+    if (mediaTarget) {
+      setCommunityHubArrival(value => value + 1);
+      navigatePage({
+        studio: mediaEditorDestination(mediaTarget.sceneId),
+        studioTab: 'community',
+        communityHub: mediaTarget.id,
+        skill: null,
+        settings: null,
+        assets: false,
+        skills: false,
+        templates: false,
+        ...lastExplore.current,
+      }, false, 'from-page');
+      return;
+    }
+    openStandaloneModelHub(modelHub);
+  };
   const openScenarioHub = useCallback((fromPage = false) => {
     navigatePage({ scenarioHub: true, scenarioCategory: null, templates: false, ...lastExplore.current }, false, fromPage ? 'from-page' : undefined);
   }, [navigatePage]);
@@ -939,14 +963,18 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
   // - Single route-level emitter for the entire Studio SPA (Section 7.1 Rule 2).
   // - Embedded hostChrome sub-views NEVER emit `page_viewed`.
   // - In-page tab/filter changes keep `v2RouteArrival.arrivalKey` stable and never duplicate.
-  const v2RouteArrival = resolveV2PageArrival(page, { templatesPage, standaloneMcp }, projectId);
+  const v2RouteArrival = resolveV2PageArrival(page, { templatesPage, standaloneMcp, pathname: routerLocation.pathname }, projectId);
   const v2InitialLoadReportedRef = useRef(false);
   const v2RouteArrivalRef = useRef(v2RouteArrival);
   v2RouteArrivalRef.current = v2RouteArrival;
   useEffect(() => {
     const emitArrival = () => {
       const arrival = v2RouteArrivalRef.current;
-      if (!arrival || hostChrome || !isTrackingV2Active()) return;
+      if (!arrival) {
+        clearV2ActivePageContext();
+        return;
+      }
+      if (hostChrome || !isTrackingV2Active()) return;
       const attr = captureV2AttributionFromLocation();
       const loadMs = !v2InitialLoadReportedRef.current && typeof performance !== 'undefined'
         ? Math.max(0, Math.round(performance.now()))
@@ -983,7 +1011,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
     return onTrackingV2Activated(() => {
       emitArrival();
     });
-  }, [v2RouteArrival?.arrivalKey, hostChrome]);
+  }, [v2RouteArrival?.arrivalKey, v2RouteArrival?.page, v2RouteArrival?.scene, hostChrome]);
   // Where the top navigation is shown, so its clicks segment by the page the user was on.
   const navTrackingPage = resolveNavTrackingPage(page, { templatesPage, standaloneMcp });
   // Keep listening for checkout returns after the sidebar drawer closes.
@@ -1000,7 +1028,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
     navigatePage({
       superAgent: true,
       superAgentChat: chat,
-      superAgentMode: chat ? null : (sourcePage?.superAgentMode ?? 'game'),
+      superAgentMode: chat ? null : (sourcePage?.superAgentMode ?? null),
       templates: false,
     });
   };
@@ -1020,7 +1048,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
         navigatePage({ superAgent: true, superAgentChat: lastAgentChat.current, superAgentMode: null, settings: null, templates: false, template: null });
         return;
       }
-      navigatePage({ superAgent: true, superAgentChat: null, superAgentMode: 'game', settings: null, templates: false, template: null });
+      navigatePage({ superAgent: true, superAgentChat: null, superAgentMode: null, settings: null, templates: false, template: null });
       setAgentHomeVisit(visit => visit + 1);
       return;
     }
@@ -1063,7 +1091,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
   useEffect(() => subscribeDesktopMenuActions(action => desktopMenuHandlerRef.current(action)), []);
   const blockedSettings = settings === 'local' && !localAgentsEnabled;
   const visibleSettings = templatesPage || standaloneMcp || blockedSettings ? null : settings;
-  const showStudioBackToExplore = page.studio?.scene.modality === 'image' && fromExplore && !sourcePage.community && !sourcePage.medium;
+  const showStudioBackToExplore = (page.studio?.scene.modality === 'image' || Boolean(page.communityHub)) && fromExplore && !sourcePage.community && !sourcePage.medium;
   const openTemplateFromOverlay = (id: string) => {
     if (switchingDisabled) return;
     if (guestMode) {
@@ -1236,7 +1264,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
     },
     onOpenBrandKit: brandKitEnabled ? kitId => navigatePage({ settings: 'brand-kit', brandKit: kitId ?? null, assets: false, skills: false, templates: false }) : undefined,
     onOpenMcp: () => openMcp(undefined, undefined, false),
-    onOpenModelHub: openModelHub,
+    onOpenModelHub: openStandaloneModelHub,
     onNotify: (msg, tone = 'info') => navigationToast.showToast(msg, tone, 'feedback'),
   };
 
@@ -1383,6 +1411,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
         showStudioBackToExplore={Boolean(showStudioBackToExplore)}
         connectionEntry={connectionEntry.current}
         studioVisit={studioVisit}
+        communityHubArrival={communityHubArrival}
         agentHomeVisit={agentHomeVisit}
         studioDrafts={studioDrafts}
         skillBriefs={skillBriefs}

@@ -958,7 +958,11 @@
     "White-Shroud Figure Into Storm": "白布覆身孤影步入旷野风暴",
     "Wild Rabbit Kit Burrow POV to Sunlight": "幼兔第一视角跃出幽暗地洞迎向晨光",
     "Wonder & Craft": "奇观与工艺",
-    "Young Man Reading on Floating Cloud": "端坐晴空浮云静静读书的少年"
+    "Young Man Reading on Floating Cloud": "端坐晴空浮云静静读书的少年",
+    "Image Community": "图片社区",
+    "Video Community": "视频社区",
+    "Community models": "社区模型",
+    "Explore ready-to-remix works and prompts across {models}.": "浏览 {models} 精选作品与提示词，一键做同款。"
   },
   "ja": {
     "New model": "新モデル",
@@ -1491,7 +1495,11 @@
     "{seconds}s": "{seconds}秒",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "自然な動きと映画的なライティングを実現するAI動画生成。",
     "Story & Cinema": "ストーリー・シネマ",
-    "Wonder & Craft": "ワンダー・クラフト"
+    "Wonder & Craft": "ワンダー・クラフト",
+    "Image Community": "画像コミュニティ",
+    "Video Community": "動画コミュニティ",
+    "Community models": "コミュニティモデル",
+    "Explore ready-to-remix works and prompts across {models}.": "{models} の厳選作品とプロンプトを見て、すぐ同スタイルで作成。"
   },
   "ko": {
     "New model": "새 모델",
@@ -2024,7 +2032,11 @@
     "{seconds}s": "{seconds}초",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "자연스러운 움직임과 시네마틱 조명을 갖춘 AI 영상 생성.",
     "Story & Cinema": "시네마 스토리",
-    "Wonder & Craft": "경이 & 공예"
+    "Wonder & Craft": "경이 & 공예",
+    "Image Community": "이미지 커뮤니티",
+    "Video Community": "비디오 커뮤니티",
+    "Community models": "커뮤니티 모델",
+    "Explore ready-to-remix works and prompts across {models}.": "{models}의 엄선된 작품과 프롬프트를 둘러보고 바로 리믹스해 보세요."
   },
   "de": {
     "New model": "Neues Modell",
@@ -2557,7 +2569,11 @@
     "{seconds}s": "{seconds} Sek.",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "Ausdrucksstarke KI-Videogenerierung mit natürlicher Bewegung und filmischem Licht.",
     "Story & Cinema": "Story & Kino",
-    "Wonder & Craft": "Wunder & Handwerk"
+    "Wonder & Craft": "Wunder & Handwerk",
+    "Image Community": "Bild-Community",
+    "Video Community": "Video-Community",
+    "Community models": "Community-Modelle",
+    "Explore ready-to-remix works and prompts across {models}.": "Entdecke kuratierte Werke und Prompts für {models} zum direkten Remixen."
   },
   "fr": {
     "New model": "Nouveau modèle",
@@ -3090,7 +3106,11 @@
     "{seconds}s": "{seconds} s",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "Génération vidéo IA expressive au mouvement naturel et éclairage cinématographique.",
     "Story & Cinema": "Narration & Cinéma",
-    "Wonder & Craft": "Merveilles & Artisanat"
+    "Wonder & Craft": "Merveilles & Artisanat",
+    "Image Community": "Communauté Image",
+    "Video Community": "Communauté Vidéo",
+    "Community models": "Modèles de la communauté",
+    "Explore ready-to-remix works and prompts across {models}.": "Explorez les créations et prompts sélectionnés pour {models} prêts à remixer."
   },
   "ru": {
     "New model": "Новая модель",
@@ -3623,7 +3643,11 @@
     "{seconds}s": "{seconds} с",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "Выразительная генерация видео с естественной динамикой и кинематографичным светом.",
     "Story & Cinema": "Сюжет и кино",
-    "Wonder & Craft": "Чудеса и ремесло"
+    "Wonder & Craft": "Чудеса и ремесло",
+    "Image Community": "Сообщество изображений",
+    "Video Community": "Видеосообщество",
+    "Community models": "Модели сообщества",
+    "Explore ready-to-remix works and prompts across {models}.": "Смотрите подборки работ и промптов для {models} с запуском ремикса в один клик."
   },
   "es": {
     "New model": "Nuevo modelo",
@@ -4156,7 +4180,11 @@
     "{seconds}s": "{seconds} s",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "Generación de video IA expresiva con movimiento natural e iluminación cinematográfica.",
     "Story & Cinema": "Narrativa y Cine",
-    "Wonder & Craft": "Maravilla y Oficio"
+    "Wonder & Craft": "Maravilla y Oficio",
+    "Image Community": "Comunidad de imagen",
+    "Video Community": "Comunidad de vídeo",
+    "Community models": "Modelos de la comunidad",
+    "Explore ready-to-remix works and prompts across {models}.": "Explora obras y prompts seleccionados de {models} listos para remezclar."
   },
   "pt-BR": {
     "New model": "Novo modelo",
@@ -4689,7 +4717,11 @@
     "{seconds}s": "{seconds} s",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "Geração de vídeo IA expressiva com movimento natural e iluminação cinematográfica.",
     "Story & Cinema": "Narrativa e Cinema",
-    "Wonder & Craft": "Maravilha e Arte"
+    "Wonder & Craft": "Maravilha e Arte",
+    "Image Community": "Comunidade de imagem",
+    "Video Community": "Comunidade de vídeo",
+    "Community models": "Modelos da comunidade",
+    "Explore ready-to-remix works and prompts across {models}.": "Explore obras e prompts selecionados de {models} prontos para recriar."
   },
   "it": {
     "New model": "Nuovo modello",
@@ -5222,7 +5254,11 @@
     "{seconds}s": "{seconds} s",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "Generazione video AI espressiva con movimento naturale e luce cinematografica.",
     "Story & Cinema": "Storia e Cinema",
-    "Wonder & Craft": "Meraviglia e Artigianato"
+    "Wonder & Craft": "Meraviglia e Artigianato",
+    "Image Community": "Community immagini",
+    "Video Community": "Community video",
+    "Community models": "Modelli della community",
+    "Explore ready-to-remix works and prompts across {models}.": "Esplora opere e prompt curati per {models} pronti da ricreare."
   },
   "tr": {
     "New model": "Yeni model",
@@ -5755,6 +5791,10 @@
     "{seconds}s": "{seconds} sn",
     "Expressive AI video generation with natural motion, cinematic lighting & reference-driven control.": "Doğal hareket ve sinematik ışıkla etkileyici yapay zekâ video üretimi.",
     "Story & Cinema": "Hikâye ve Sinema",
-    "Wonder & Craft": "Harika ve Zanaat"
+    "Wonder & Craft": "Harika ve Zanaat",
+    "Image Community": "Görsel Topluluğu",
+    "Video Community": "Video Topluluğu",
+    "Community models": "Topluluk modelleri",
+    "Explore ready-to-remix works and prompts across {models}.": "{models} için seçilmiş eserleri ve istemleri keşfedip tek tıkla yeniden oluşturun."
   }
 }

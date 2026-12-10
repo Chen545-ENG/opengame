@@ -34,8 +34,10 @@ import { idempotencyReceipts, jobs } from '../db/schema/jobs.ts';
 import {
   projectFiles,
   projectVersionFiles,
+  projectVersions,
 } from '../db/schema/project-files.ts';
 import { projects } from '../db/schema/projects.ts';
+import { libraryCopyName } from '../contracts/jobs.ts';
 import type { QueueService } from '../infra/queues.ts';
 import { projectChannel, type RedisEventBus } from '../infra/redis.ts';
 import {
@@ -49,6 +51,7 @@ import {
 import { loadProjectOrThrow } from './project-files-service.ts';
 import {
   libraryFileGone,
+  libraryFilePath,
   movableVersionColumns,
   moveVersionToShelf,
   versionLocation,
@@ -329,6 +332,41 @@ function sha256Json(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+const MEDIA_FILENAME_QUERY_RE = /\S.*\.(png|jpe?g|webp|gif|avif|svg|mp4|mov|webm|mkv|m4v|ogv|mp3|wav|m4a|aac|ogg|oga|opus|flac|glb|gltf)$/i;
+const SYNTHETIC_STORAGE_FILENAME_RE = /^media\.[a-z0-9]+$/i;
+
+function normalizeAssetSearchText(value: string): string {
+  return value.trim().normalize('NFC').toLowerCase();
+}
+
+function searchableVersionFilename(
+  row: Pick<LibraryVersionRow, 'assetId' | 'id' | 'source' | 'filename' | 'shelfPath'>,
+): string | undefined {
+  if (!row.filename) return undefined;
+  if (row.source === 'game') return row.filename;
+  if (!SYNTHETIC_STORAGE_FILENAME_RE.test(row.filename)) return row.filename;
+  // Library uploads/generations store synthetic `media.<ext>` in S3 (no shelfPath) or at
+  // `<assetId>/<versionId>/media.<ext>`, whereas Shelf-indexed chat attachments keep the real user basename.
+  if (row.shelfPath && row.shelfPath !== libraryFilePath(row.assetId, row.id, row.filename)) {
+    return row.filename;
+  }
+  return undefined;
+}
+
+function matchesExactAssetFilename(
+  asset: LibraryAsset,
+  versionRows: readonly LibraryVersionRow[],
+  normalizedNeedle: string,
+): boolean {
+  if (normalizeAssetSearchText(asset.name) === normalizedNeedle) return true;
+  for (const row of versionRows) {
+    if (row.displayName && normalizeAssetSearchText(row.displayName) === normalizedNeedle) return true;
+    const filename = searchableVersionFilename(row);
+    if (filename && normalizeAssetSearchText(filename) === normalizedNeedle) return true;
+  }
+  return false;
+}
+
 function validateAssetName(value: unknown): string {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > 200 || /[\x00-\x1f]/.test(value)) {
     throw new CloudError('INVALID_ARGUMENT', 'Asset name must contain 1-200 printable characters', {
@@ -437,7 +475,13 @@ export function validatePublicImportUrl(raw: unknown): string {
   return normalized;
 }
 
-type LibraryVersionRow = typeof assetVersions.$inferSelect & { generationMode: string | null };
+type LibraryVersionRow = typeof assetVersions.$inferSelect & {
+  generationMode: string | null;
+  /** For `render` versions: the export the video came from, its project's title and the rendered version number. */
+  exportJobId?: string | null;
+  sourceProjectTitle?: string | null;
+  sourceProjectVersionNumber?: number | null;
+};
 
 /**
  * Remembers deleted versions that point at Shelf files, so indexing does not bring a deleted game asset back until
@@ -476,6 +520,17 @@ function toAssetVersionDto(row: LibraryVersionRow, modality: AssetModality): Ass
     filename: row.filename,
     ...(row.displayName ? { name: row.displayName } : {}),
     ...(row.sourceGameId ? { game: { id: row.sourceGameId, title: row.sourceGameTitle ?? row.sourceGameId } } : {}),
+    ...(row.sourceProjectId && row.sourceProjectVersionId
+      ? {
+          project: {
+            id: row.sourceProjectId,
+            versionId: row.sourceProjectVersionId,
+            ...(row.exportJobId ? { exportJobId: row.exportJobId } : {}),
+            ...(row.sourceProjectTitle ? { title: row.sourceProjectTitle } : {}),
+            ...(typeof row.sourceProjectVersionNumber === 'number' ? { versionNumber: row.sourceProjectVersionNumber } : {}),
+          },
+        }
+      : {}),
     mimeType: row.mimeType,
     bytes: Number(row.sizeBytes),
     sha256: row.sha256,
@@ -839,6 +894,18 @@ export class AssetLibraryService {
               ts,
             };
             await this.eventBus.publish(projectChannel(ctx.workspaceId, targetProjectId), historyEvt).catch(() => {});
+          }
+          // An instant upload skips the media worker, so queue its library copy here (OPEND-6773). The project file
+          // is committed either way; the copy job probes the bytes and skips anything that is not media.
+          if (/^(image|video|audio)\//.test(blob.mimeType || mimeType)) {
+            await this.queues
+              .enqueueMediaIngest('library_copy', {
+                workspaceId: ctx.workspaceId,
+                sha256: blob.sha256,
+                sourceId: uploadId,
+                name: libraryCopyName(filename),
+              })
+              .catch(() => {});
           }
 
           return {
@@ -1718,9 +1785,17 @@ export class AssetLibraryService {
     return this.db.select({
       ...getTableColumns(assetVersions),
       generationMode: sql<string | null>`${jobs.inputPayload} ->> 'mode'`,
+      exportJobId: sql<string | null>`${jobs.inputPayload} ->> 'exportJobId'`,
+      sourceProjectTitle: projects.title,
+      sourceProjectVersionNumber: projectVersions.versionNumber,
     })
       .from(assetVersions)
       .leftJoin(jobs, and(eq(jobs.id, assetVersions.jobId), eq(jobs.workspaceId, assetVersions.workspaceId)))
+      .leftJoin(projects, and(eq(projects.id, assetVersions.sourceProjectId), eq(projects.workspaceId, assetVersions.workspaceId)))
+      .leftJoin(projectVersions, and(
+        eq(projectVersions.id, assetVersions.sourceProjectVersionId),
+        eq(projectVersions.workspaceId, assetVersions.workspaceId),
+      ))
       .where(and(eq(assetVersions.workspaceId, workspaceId), inArray(assetVersions.assetId, assetIds)));
   }
 
@@ -1734,7 +1809,7 @@ export class AssetLibraryService {
     if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new CloudError('INVALID_ARGUMENT', 'Invalid asset pagination parameters', { status: 400 });
     }
-    if (input.source && input.source !== 'upload' && input.source !== 'generated' && input.source !== 'game') {
+    if (input.source && !['upload', 'generated', 'game', 'render'].includes(input.source)) {
       throw new CloudError('INVALID_ARGUMENT', 'Invalid source filter', { status: 400 });
     }
     if (input.audioKind !== undefined && !isAudioKind(input.audioKind)) {
@@ -1786,21 +1861,31 @@ export class AssetLibraryService {
       versionsByAsset.set(row.assetId, bucket);
     }
 
-    const needle = input.query?.trim().toLowerCase() || '';
+    const query = input.query?.trim() ?? '';
+    const needle = query ? normalizeAssetSearchText(query) : '';
+    const exactFilenameQuery = Boolean(query && MEDIA_FILENAME_QUERY_RE.test(query));
     const filtered = assetRows
-      .map((row) => toLibraryAssetDto(row, versionsByAsset.get(row.id) ?? []))
-      .filter((asset) => {
+      .map((row) => {
+        const rows = versionsByAsset.get(row.id) ?? [];
+        return { asset: toLibraryAssetDto(row, rows), rows };
+      })
+      .filter(({ asset, rows }) => {
         if (input.source || input.audioKind) {
           const current = asset.versions.find((v) => v.id === asset.currentVersionId) ?? asset.versions.at(-1);
           if (input.source && current?.source !== input.source) return false;
           if (input.audioKind && current?.audioKind !== input.audioKind) return false;
         }
         if (needle) {
-          const haystack = `${asset.name} ${asset.versions.map((v) => `${v.prompt ?? ''} ${v.model ?? ''} ${v.game?.title ?? ''}`).join(' ')}`.toLowerCase();
-          if (!haystack.includes(needle)) return false;
+          if (exactFilenameQuery) {
+            if (!matchesExactAssetFilename(asset, rows, needle)) return false;
+          } else {
+            const haystack = `${asset.name} ${rows.map((row) => `${searchableVersionFilename(row) ?? ''} ${row.displayName ?? ''} ${row.prompt ?? ''} ${row.model ?? ''} ${row.sourceGameId ? (row.sourceGameTitle ?? row.sourceGameId) : ''} ${row.sourceProjectTitle ?? ''}`).join(' ')}`.normalize('NFC').toLowerCase();
+            if (!haystack.includes(needle)) return false;
+          }
         }
         return true;
-      });
+      })
+      .map(({ asset }) => asset);
 
     const page = filtered.slice(offset, offset + limit);
     return {

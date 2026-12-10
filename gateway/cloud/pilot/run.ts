@@ -24,7 +24,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { AttachmentRef, InputStatus, PilotClient } from '@powerformer-internal/pilot-sdk';
+import type { AttachmentRef, InputStatus, ModelSelection, PilotClient } from '@powerformer-internal/pilot-sdk';
 import { dataDirKey, isCloudDataOwner } from '../../../shared/cloud-data-dir.ts';
 import { PILOT_MODEL_AUTH_FAILED_MESSAGE } from '../../../shared/pilot-errors.ts';
 import { SUPER_AGENT_TURN_TIMEOUT_MS, isPaidGenerationPolicy, type PilotMediaPolicy, type SuperAgentChat, type SuperAgentPilotInput } from '../../../shared/super-agent.ts';
@@ -32,9 +32,15 @@ import type { PilotTurnClaims, PilotTurnTokens } from '../../../src/auth/pilot-t
 import { projectMountPath } from '../../../shared/agent-projects.ts';
 import type { AttachmentTarget, PilotHandover } from './attachments.ts';
 import type { PilotSendInputOptions } from './client.ts';
-import { createPilotEventTranslator, pilotMessageId, type PilotEventSink, type PilotTranslatorResume } from './events.ts';
+import {
+  createPilotEventTranslator,
+  pilotMessageId,
+  type PilotEventSink,
+  type PilotTranslatorContext,
+  type PilotTranslatorResume,
+} from './events.ts';
 import { ATTACHMENT_MESSAGES } from '../shelf/attachments.ts';
-import { CloudTurnError } from './models.ts';
+import { CloudTurnError, splitModelValue } from './models.ts';
 import {
   observePilotRequest,
   trackPilotSseStream,
@@ -145,6 +151,12 @@ export type PilotTurnDeps = {
   signal: AbortSignal;
   /** Receives the turn's progress as conversation run events; without it progress is not shown. */
   onEvent?: PilotEventSink;
+  /** Receives structured live media job creation, progress, and completion updates from Pilot. */
+  onMediaJobs?: PilotTranslatorContext['onMediaJobs'];
+  /** Resolves the active game ID dynamically when a turn creates a game mid-turn. */
+  getGameId?: () => string | undefined;
+  /** Called as soon as a bound game is loaded for the turn so Studio can open its waiting stage immediately. */
+  onGameBound?: (gameId: string, game: PilotGame) => Promise<void> | void;
   /**
    * The turn's attachments, checked when the turn started (OPEND-6095): copies them into a project mounted into the
    * session and returns the attachment list and the images to show the model.
@@ -404,7 +416,7 @@ export async function settlePilotInput(
 
 type SendResult =
   | { kind: 'policy-tightened'; policy: PilotMediaPolicy }
-  | { kind: 'accepted' }
+  | { kind: 'accepted'; appliedModel?: ModelSelection }
   | { kind: 'session-missing' }
   /** Pilot may hold the input; keep the send record. */
   | { kind: 'uncertain' }
@@ -500,6 +512,8 @@ export async function followPilotTurn(input: {
   requestId: string;
   after: string | null | undefined;
   onEvent?: PilotEventSink;
+  onMediaJobs?: PilotTranslatorContext['onMediaJobs'];
+  getGameId?: () => string | undefined;
   /** Continues a turn whose earlier events are already shown. */
   resume?: PilotTranslatorResume;
   /** The game the turn works on. */
@@ -518,7 +532,11 @@ export async function followPilotTurn(input: {
 }): Promise<{ final: FinalInput; cursor: string | null }> {
   const { client, sessionId, requestId, signal } = input;
   const translator = input.onEvent && input.after !== undefined
-    ? createPilotEventTranslator(input.onEvent, requestId, input.resume, { gameId: input.gameId })
+    ? createPilotEventTranslator(input.onEvent, requestId, input.resume, {
+        gameId: input.gameId,
+        ...(input.getGameId ? { getGameId: input.getGameId } : {}),
+        ...(input.onMediaJobs ? { onMediaJobs: input.onMediaJobs } : {}),
+      })
     : null;
   let cursor = input.after ?? null;
   const shown = (eventCursor: string) => {
@@ -701,6 +719,8 @@ async function followToEnd(input: {
       requestId: record.requestId,
       after: input.after,
       onEvent: deps.onEvent,
+      ...(deps.onMediaJobs ? { onMediaJobs: deps.onMediaJobs } : {}),
+      ...(deps.getGameId ? { getGameId: deps.getGameId } : {}),
       resume: input.resume,
       ...(input.game ? { gameId: input.game.gameId } : {}),
       onProgress: (cursor, replies) => {
@@ -893,11 +913,18 @@ export async function runPilotTurn(
     const stopping = () => chat.remote?.activeInput?.requestId === requestId && chat.remote.activeInput.stopRequested;
     if (stopping()) return { kind: 'stopped' };
     const tokens = await mcpTokens();
+    const desiredModel = chat.model ? splitModelValue(chat.model) : null;
+    const sessionRecord = chat.remote?.session;
+    const modelSwitch = desiredModel && sessionRecord
+      && (sessionRecord.modelProvider !== desiredModel.provider || sessionRecord.modelId !== desiredModel.id)
+      ? desiredModel
+      : undefined;
     let restrictedByTransport: PilotMediaPolicy | undefined;
     let stoppedByTransport = false;
     let attempted = false;
     const options: PilotSendInputOptions = {
       mediaPolicy,
+      ...(modelSwitch ? { model: modelSwitch } : {}),
       beforeSendAttempt: async () => {
         if (stopping()) {
           stoppedByTransport = true;
@@ -912,6 +939,8 @@ export async function runPilotTurn(
         ? { mcpToken: tokens.accessToken, mcpRefreshToken: tokens.refreshToken, mcpTokenExpiresIn: tokens.expiresIn }
         : {}),
     };
+    const withApplied = (res: SendResult): SendResult =>
+      res.kind === 'accepted' && modelSwitch ? { kind: 'accepted', appliedModel: modelSwitch } : res;
     const command = client.sendInput(sessionId, text, requestId, options);
     const guardedAttempt = async (): Promise<SendResult> => {
       const policy = await stricterPolicy(mediaPolicy);
@@ -924,20 +953,20 @@ export async function runPilotTurn(
       return restrictedByTransport ? { kind: 'policy-tightened', policy: restrictedByTransport } : result;
     };
     let result = await guardedAttempt();
-    if (result.kind !== 'uncertain') return result;
+    if (result.kind !== 'uncertain') return withApplied(result);
     result = await guardedAttempt();
-    if (result.kind !== 'uncertain') return result;
+    if (result.kind !== 'uncertain') return withApplied(result);
     checkStopped();
     try {
       await observePilotRequest('get_input', () =>
         client.getInput(sessionId, requestId, AbortSignal.any([signal, AbortSignal.timeout(deadlineMs)])),
       );
-      return { kind: 'accepted' };
+      return withApplied({ kind: 'accepted' });
     } catch (error) {
       checkStopped();
       if (errorCode(error) !== 'not_found') return { kind: 'uncertain' };
     }
-    return guardedAttempt();
+    return withApplied(await guardedAttempt());
   };
 
   const fail = async (error: string, clear: boolean): Promise<PilotTurnOutcome> => {
@@ -1010,6 +1039,7 @@ export async function runPilotTurn(
         checkStopped();
         return { state: 'failed', error: PILOT_MESSAGES.gameNotFound };
       }
+      await deps.onGameBound?.(session.game.gameId, game);
     }
 
     // Hints carried on conversation artifacts or user message attachments (e.g. Design Studio scenario and title).
@@ -1094,6 +1124,9 @@ export async function runPilotTurn(
         hasAttachments: Boolean(turnUserMessage?.attachments?.length),
         hasPublishSelection: Boolean(publish),
         hasCompactedHistory,
+        supportsChoiceCard:
+          turnUserMessage?.supportsChoiceCard === true
+          && turnUserMessage?.interactionTrack === 'creative-align',
       });
       return formatTurnContext(
         conversationEntryMode(chat),
@@ -1244,6 +1277,14 @@ export async function runPilotTurn(
     // confirmed acceptance time separately so they do not consume the queue budget,
     // and reconnecting does not restart that budget.
     record.acceptedAt = Date.now();
+    if (
+      result.appliedModel
+      && chat.remote?.session
+      && chat.model === `${result.appliedModel.provider}/${result.appliedModel.id}`
+    ) {
+      chat.remote.session.modelProvider = result.appliedModel.provider;
+      chat.remote.session.modelId = result.appliedModel.id;
+    }
     await deps.persist();
     const policyAfterSend = await stricterPolicy(mediaPolicy);
     if (policyAfterSend && !record.stopRequested) return await replaceAndRetry(client, record, policyAfterSend);

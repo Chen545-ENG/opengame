@@ -1048,6 +1048,33 @@ test('server headless capture/playtest use isolated clients and canvas-only outp
   }catch(error){if(/EPERM|EACCES|Operation not permitted|Failed to launch|sandbox|MachPortRendezvous|bootstrap_check_in/i.test(String(error))){t.skip('Sandbox blocks local Chrome or loopback: '+String(error).slice(0,300));return;}throw error;}
 }));
 
+test('a cloud revision copy loads its /motion-api playUrl in the headless browser (OPEND-6533)',async t=>{
+  if(!await browserExecutable().catch(()=>undefined)){t.skip('Local Chrome is unavailable; no browser download attempted');return;}
+  const previousMode=runtimeEnv.raw('deploymentMode');
+  runtimeEnv.set('deploymentMode','cloud');
+  const tmp=await mkdtemp(path.join(tmpdir(),'game-cloud-capture-'));
+  const sources:Record<string,string>={
+    'index.html':'<!doctype html><canvas id="game" width="1280" height="720"></canvas><script src="./client.js"></script>',
+    'client.js':"const c=document.querySelector('canvas'),x=c.getContext('2d');window.__omGame={getState:()=>({running:true})};(function f(){x.fillStyle='#246';x.fillRect(0,0,c.width,c.height);x.fillStyle='#fbbf24';x.fillRect(240,180,320,240);requestAnimationFrame(f);})();",
+  };
+  const gameId='cloud-capture';
+  const now=new Date().toISOString();
+  const metadata={id:gameId,title:'Cloud capture',description:'',genre:'casual',orientation:'landscape',multiplayer:false,maxPlayers:1,status:'ready',cover:null,playUrl:`/api/games/${gameId}/play/index.html`,source:'mine',remixOf:null,controls:'',createdAt:now,updatedAt:now};
+  let copy:Awaited<ReturnType<typeof copyGameRevision>>|undefined;
+  try{
+    copy=await copyGameRevision({gameId,metadata,files:Object.keys(sources).map(file=>({path:file})),tmpDir:tmp,read:async relative=>Buffer.from(sources[relative])});
+    assert.match((await copy.service.get(gameId)).playUrl,/^\/motion-api\/games\//,'cloud cards point playUrl at /motion-api');
+    const cover=await copy.service.captureCover(gameId,{delayMs:300});
+    assert.deepEqual(gameCoverDimensions(await readFile(cover.screenshotPath),'.png'),{width:1280,height:720});
+    assert.equal(cover.diagnostics.failedRequests.length,0,JSON.stringify(cover.diagnostics.failedRequests));
+  }catch(error){if(/EPERM|EACCES|Operation not permitted|Failed to launch|sandbox|MachPortRendezvous|bootstrap_check_in/i.test(String(error))){t.skip('Sandbox blocks local Chrome or loopback: '+String(error).slice(0,300));return;}throw error;}
+  finally{
+    await copy?.dispose();
+    runtimeEnv.set('deploymentMode',previousMode);
+    await rm(tmp,{recursive:true,force:true});
+  }
+});
+
 test('procedural enemy geometry and instanced eyes build from the actual client source without WebGL',async()=>{
   const THREE=await import(new URL('vendor/three.module.min.js',kitRoot).href);
   const {mergeGeometries}=await import(new URL('vendor/BufferGeometryUtils.js',kitRoot).href);
@@ -1332,6 +1359,57 @@ test('a Shelf-bound game records a trailer on a server whose disk never held its
   assert.equal(job.status,'ready',job.error);
 }));
 
+test('a Shelf-bound game is validated against a Shelf revision and becomes ready only when that revision passes (OPEND-6782)',()=>fixture(async(_,workspace)=>{
+  const projectId='validate-shelf-project';
+  const service=new GameProjects(workspace,path.join(workspace,'templates'),legacyKits);
+  service.setShelfClient({ createProject: async () => ({ projectId, revision: 'initial' }) } as ShelfClient, workspace);
+  const {game}=await service.create({...brief,requestId:'validate-shelf'});
+  assert.equal(game.status,'draft');
+  // Each revision holds the files of the same brief built on a local disk, edited so it is no longer the starter kit.
+  const plain=new GameProjects(path.join(workspace,'plain'),path.join(workspace,'templates'),legacyKits);
+  const local=path.join(plain.root,(await plain.create(brief)).game.id);
+  const starter=new Map<string,Buffer>();
+  for(const relative of (await readdir(local,{recursive:true,withFileTypes:true})).filter(entry=>entry.isFile()).map(entry=>path.relative(local,path.join(entry.parentPath,entry.name)).split(path.sep).join('/')))
+    if(relative!=='game.json'&&!relative.startsWith('.'))starter.set(relative,await readFile(path.join(local,relative)));
+  const entry=starter.get('index.html')!.toString();
+  const revisions=new Map<string,Map<string,Buffer>>([
+    ['passing',new Map([...starter,['index.html',Buffer.from(entry.replace('</html>','<!-- edited --></html>'))]])],
+    ['earlier',new Map([...starter,['index.html',Buffer.from(entry.replace('</html>','<!-- earlier --></html>'))]])],
+    ['broken',new Map([...starter,['index.html',Buffer.from(entry.replace('</html>','<script src="https://tracker.invalid/collect.js"></script></html>'))]])],
+    ['case-clash',new Map([...starter,['index.html',Buffer.from(entry.replace('</html>','<!-- clash --></html>'))],['INDEX.html',Buffer.from(entry)]])],
+  ]);
+  let latest='broken',readFails=false;
+  const reads:(string|undefined)[]=[];
+  service.setShelfRemixWriter(undefined,async(id,file,revision)=>{assert.equal(id,projectId);reads.push(revision);
+    if(readFails)throw Object.assign(new Error('Shelf is unavailable'),{status:503});
+    const bytes=revisions.get(revision!)?.get(file);if(!bytes)throw Object.assign(new Error(`${file} is not in Shelf`),{code:'ENOENT'});return bytes;},
+    async(id,revision)=>{assert.equal(id,projectId);const name=revision??latest;
+      return {revision:name,files:[...revisions.get(name)!].map(([file,bytes])=>({path:file,bytes:bytes.length}))};});
+  // The server folder holds only the game's metadata, so its files are read from the revision.
+  assert.deepEqual((await readdir(path.join(service.root,game.id))).filter(name=>!name.startsWith('.')),['game.json']);
+  assert.equal((await service.validate(game.id,{revision:'passing'})).passed,true);
+  assert(reads.length>0&&reads.every(revision=>revision==='passing'),'every file is read at the requested revision');
+  assert.equal((await service.validate(game.id)).passed,false,'without a revision the latest one is validated');
+  // A delivery of failing files leaves the game unready; one that passes makes it ready.
+  await service.recordShelfDelivery(game.id,'digest-broken',true,'broken');
+  assert.equal((await service.get(game.id)).status,'draft');
+  assert.equal((await service.promoteIfValid(game.id,'broken')).status,'draft');
+  // Files that cannot be read are not failing files: the error reaches the caller so it can check them again.
+  readFails=true;
+  await assert.rejects(service.promoteIfValid(game.id,'passing'),{status:503});
+  assert.equal((await service.get(game.id)).status,'draft');
+  readFails=false;
+  // Files Shelf holds in a form a game cannot use fail the check instead of looking unreadable, so nothing retries them.
+  assert.equal((await service.promoteIfValid(game.id,'case-clash')).status,'draft');
+  // Files without an entry replace the delivered revision: it is not validated in their place.
+  await service.recordShelfDelivery(game.id,'digest-no-entry',false,'no-entry');
+  assert.equal((await service.get(game.id)).deliveredShelfRevision,undefined);
+  // Only the revision that was delivered last becomes ready.
+  await service.recordShelfDelivery(game.id,'digest-passing',true,'passing');
+  assert.equal((await service.promoteIfValid(game.id,'earlier')).status,'draft','a passing revision older than the delivery is not promoted');
+  assert.equal((await service.promoteIfValid(game.id,'passing')).status,'ready');
+}));
+
 test('a revision copy that fails to read a file leaves nothing behind and stops reading (OPEND-6399)',async()=>{
   const tmp=await mkdtemp(path.join(tmpdir(),'game-copy-failure-'));
   try{
@@ -1573,7 +1651,19 @@ test('both bundled starter logic modules simulate and inert determinism examples
     const run=await service.simulate(game.id,{players:1,scripts:'idle',maxTicks:3});assert.equal(run.result.tick,3);
   }
   new GameRuntime(starterLogic+'\n// Math.random Date.now require import\nconst examples=["Math.random()",`Date.now()`,/require/];','examples');
-  for(const code of ['Math.random()','Math["random"]()','Date.now()','Date["now"]()','require("fs")','import("fs")','`value ${Math.random()}`'])assert.throws(()=>new GameRuntime(starterLogic+`;${code};`,'reject'),/cannot import\/require/);
+  for(const code of ['Math.random()','Math["random"]()','Date.now()','Date["now"]()','require("fs")','import("fs")','`value ${Math.random()}`'])assert.throws(()=>new GameRuntime(starterLogic+`;${code};`,'reject'),/cannot import\/require.*ctx\.random\(\)/);
+  assert.throws(
+    ()=>new GameRuntime(starterLogic+'\nexport default { meta };','reject-default'),
+    /cannot use export default.*meta, setup, validateAction, applyAction, isGameOver, viewFor/,
+  );
+  assert.throws(
+    ()=>new GameRuntime('export const meta = { minPlayers: 1, maxPlayers: 1, tickRate: 20 };','reject-missing'),
+    /Missing logic exports: setup, validateAction, applyAction, isGameOver, viewFor \(required named exports: meta, setup, validateAction, applyAction, isGameOver, viewFor\)/,
+  );
+  assert.throws(
+    ()=>new GameRuntime(starterLogic+'\nexport * from "./other.js";','reject-reexport'),
+    /Re-exports are unavailable in logic\.js/,
+  );
 }));
 
 test('empty continuation floods, unfinished messages and oversized receive buffers disconnect',t=>fixture(async(_,workspace)=>{

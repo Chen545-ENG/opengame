@@ -33,6 +33,8 @@ import { Popover } from '../components/ui/Popover';
 import { Tooltip } from '../components/ui/Tooltip';
 import { Collapsible } from '@base-ui/react/collapsible';
 import * as tracking from './pageTracking';
+import { trackV2ElementClicked } from './trackingV2';
+import { sanitizeV2EntityId } from '../../../tracking/v2/contract';
 import { useSkillLayoutMotion } from './useSkillLayoutMotion';
 import './skills.css';
 import './sceneDiscovery.css';
@@ -160,6 +162,14 @@ export function SkillsPage({ skillId, onSkillChange, routeCategory, onCategoryCh
     const reference = parameters.reference;
     if (reference && reference.modality !== 'image') return;
     const destination = mediaEditorDestination(reference ? 'image-to-video' : 'text-to-video');
+    const workId = sanitizeV2EntityId(selected.id);
+    trackV2ElementClicked({
+      page: 'template_detail',
+      area: 'skills_library',
+      element: 'use_template',
+      ...(workId ? { work_id: workId } : {}),
+      option_value: reference ? 'image_to_video' : 'text_to_video',
+    }, { studio: 'motion' });
     onCreate(destination, { modality: 'video', prompt: skillShotPrompt(selected, parameters, t), shotPreferences: { aspect: parameters.aspect, duration: parameters.duration },
       references: reference ? [{ reference: { assetId: reference.assetId, versionId: reference.versionId }, name: reference.label }] : [] });
   };
@@ -328,7 +338,7 @@ export function SkillsPage({ skillId, onSkillChange, routeCategory, onCategoryCh
                 }
               : undefined;
             chrome.openInSuperAgent!(buildSuperAgentHandoff(
-              { kind: 'skill', id: selected.id, title, subtitle: t(selected.tagline) },
+              { kind: 'skill', id: selected.id, title, subtitle: t(selected.tagline), tags: [selected.category], ...(studio?.id === 'game' ? { studio: 'game' as const } : (studio || !externalAgentSetup) ? { studio: 'motion' as const } : {}) },
               {
                 prompt: parameters.subject.trim() || undefined,
                 hiddenInstructions: externalAgentSetup

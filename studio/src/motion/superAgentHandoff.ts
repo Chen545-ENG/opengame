@@ -4,8 +4,20 @@ export const SUPER_AGENT_HANDOFF_EVENT = 'motion:super-agent-handoff';
 
 let pendingHandoff: SuperAgentHandoffPayload | null = null;
 
+export function homeBriefHandoff(prompt: string, requestId: string): SuperAgentHandoffPayload {
+  return { prompt, newChat: true, autoSend: true, requestId };
+}
+
 export function gameBriefHandoff(prompt: string, requestId: string): SuperAgentHandoffPayload {
-  return { prompt, mode: 'game', newChat: true, autoSend: true, gameBriefRequestId: requestId };
+  return {
+    prompt,
+    mode: 'game',
+    newChat: true,
+    autoSend: true,
+    gameBriefRequestId: requestId,
+    interactionTrack: 'creative-align',
+    supportsChoiceCard: true,
+  };
 }
 
 export function queueSuperAgentHandoff(payload: SuperAgentHandoffPayload): void {

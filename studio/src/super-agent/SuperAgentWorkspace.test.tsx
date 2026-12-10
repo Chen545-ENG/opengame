@@ -30,6 +30,7 @@ import { dispatchCloudSignOutAccountChanged, setCachedCloudDisklessMode, setClou
 import { setFollowUpBehavior } from '../utils/superAgentPreferences';
 import { resetAccountHandoffSessions } from './useAccountHandoff';
 import { setPrivateSwrIdentity } from '../motion/swrCache';
+import { readBuildWait, writeBuildWait } from './buildWaitStore';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -4774,7 +4775,7 @@ it.each([false, true])('preserves the game viewer flow when play while waiting i
 it.each([
   ['New task', '.om-sa-new-chat-btn'],
   ['the Super Agent sidebar title', 'button[aria-label="Super Agent · Back to home"]'],
-])('clicking %s resets to a clean Game mode draft without creating a persisted chat until submission', async (_label, selector) => {
+])('clicking %s resets to a clean neutral Super Agent draft without creating a persisted chat until submission', async (_label, selector) => {
   const onChatIdChange = vi.fn();
   const fetchSpy = globalThis.fetch as unknown as ReturnType<typeof vi.fn>;
 
@@ -4808,10 +4809,8 @@ it.each([
     ([input, init]) => String(input) === `${SUPER_AGENT_API}/chats` && init?.method === 'POST',
   );
   expect(createCalls).toHaveLength(0);
-  expect(onChatIdChange).toHaveBeenCalledWith(null, false, 'game');
-  expect(document.querySelector('.om-sa-stream')?.getAttribute('data-mode')).toBe('game');
-  // Dedicated Game Studio mode omits the redundant cross-studio composer switcher pill.
-  expect(document.querySelector('.om-sa-active-mode-pill')).toBeNull();
+  expect(onChatIdChange).toHaveBeenCalledWith(null, false, null);
+  expect(document.querySelector('.om-sa-stream')?.getAttribute('data-mode')).toBeNull();
   expect(document.querySelector('.om-sa-viewer')).toBeNull();
 });
 
@@ -7359,7 +7358,7 @@ it('enters Design Studio from starter card with all 8 modules, floating option p
     await act(async () => designCard.click());
     await flushMore();
 
-    // All 8 Design Studio modules appear in the hero switcher with Image design first & active by default
+    // All 9 Design Studio modules appear in the hero switcher with Image design first & active by default
     expect(container.textContent).toContain('Design anything, from visuals to live HTML');
     const moduleLabels = [...container.querySelectorAll('.om-sa-design-module-card')].map(el => el.textContent?.trim());
     expect(moduleLabels).toEqual([
@@ -7370,6 +7369,7 @@ it('enters Design Studio from starter card with all 8 modules, floating option p
       'Live artifact',
       'Prototype',
       'Document',
+      'Poster',
       'WebGL',
     ]);
 
@@ -12011,10 +12011,14 @@ it('reloads a cloud deep link when the signed-in account identity is established
   expect(originalStream.closed).toBe(true);
   expect(onChatIdChange).not.toHaveBeenCalled();
 
-  // An account notification that does not change the cache owner is not a new load.
+  // Account notifications also retire the current session generation before its
+  // identity is re-verified, even if the scope string has not changed yet.
+  const hydratedStream = MockEventSource.instances.at(-1)!;
   await act(async () => window.dispatchEvent(new Event('motion:account-changed')));
   await flush();
-  expect(chatGets).toBe(2);
+  expect(chatGets).toBe(3);
+  expect(hydratedStream.closed).toBe(true);
+  expect(MockEventSource.instances.at(-1)).not.toBe(hydratedStream);
 });
 
 it.each(['before', 'after'])('keeps the conversation readable when a successful SSE snapshot arrives %s a failed initial GET', async order => {
@@ -12294,4 +12298,233 @@ it('syncs requestedGameId on feed Next switch and clears it when closing the gam
   await act(async () => closeBtn.click());
   await flush();
   expect(onRequestedGameIdChange).toHaveBeenCalledWith(null);
+});
+
+it('resets to neutral Super Agent mode instead of forcing game mode on in-page new chat and active chat deletion', async () => {
+  const onChatIdChange = vi.fn();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith(`/super-agent/chats/${CHAT_ID}`) && init?.method === 'DELETE') {
+      return new Response(JSON.stringify({ deleted: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return baseFetch(input, init);
+  }) as any;
+
+  await act(async () => {
+    root.render(
+      <I18nProvider initialLocale="en">
+        <SuperAgentWorkspace
+          active
+          chatId={CHAT_ID}
+          requestedMode={null}
+          onChatIdChange={onChatIdChange}
+          onOpenDesignProject={vi.fn()}
+          onOpenMotionProject={vi.fn()}
+          onOpenAsset={vi.fn()}
+          onOpenBrandKit={vi.fn()}
+          onOpenAgentSettings={vi.fn()}
+          onOpenMcp={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+  });
+  await flush();
+  await flush();
+
+  // Clicking in-page New task resets to neutral mode (`null`), not `'game'`.
+  const newChatBtn = container.querySelector<HTMLButtonElement>('button.om-sa-new-chat-btn')!;
+  expect(newChatBtn).toBeTruthy();
+  onChatIdChange.mockClear();
+  await act(async () => newChatBtn.click());
+  await flush();
+  expect(onChatIdChange).toHaveBeenCalledWith(null, false, null);
+
+  // Deleting the active conversation from the sidebar also falls back to neutral mode (`null`).
+  const moreBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Conversation actions"]')!;
+  expect(moreBtn).toBeTruthy();
+  onChatIdChange.mockClear();
+  await act(async () => moreBtn.click());
+  await flush();
+  const deleteMenuItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+    item => item.textContent?.includes('Delete conversation'),
+  )!;
+  expect(deleteMenuItem).toBeTruthy();
+  await act(async () => deleteMenuItem.click());
+  await flush();
+  expect(onChatIdChange).toHaveBeenCalledWith(null, true, null);
+});
+
+it('resolves a followed building placeholder through the collapse map when returning to the finished game', async () => {
+  clearSuperAgentCache();
+  onTestFinished(() => {
+    writeBuildWait(null);
+  });
+
+  const chatId = 'chat-build-wait-collapse-after-follow';
+  const followedGameId = 'game-followed-collapsed';
+  const trailingGameId = 'game-trailing-fallback';
+  const stalePlaceholder: SuperAgentArtifact = {
+    id: `game:${followedGameId}@1`,
+    kind: 'game-project',
+    title: 'Initial Draft',
+    subtitle: 'casual · Game Studio',
+    projectId: followedGameId,
+    scenario: 'portrait',
+    revision: '2026-12-09T14:11:54.745Z',
+    playableRevision: '1',
+    buildPhase: 'building',
+    url: `/motion-api/games/${followedGameId}/play/index.html?revision=1`,
+    createdAt: 1_000,
+    updatedAt: 1_000,
+  };
+  const finishedReplacement: SuperAgentArtifact = {
+    id: `game:${followedGameId}@4`,
+    kind: 'game-project',
+    title: 'Finished Fruit Stack',
+    subtitle: 'casual · Game Studio',
+    projectId: followedGameId,
+    scenario: 'portrait',
+    revision: '2026-12-09T14:19:05.225Z',
+    playableRevision: '4',
+    buildPhase: 'ready',
+    url: `/motion-api/games/${followedGameId}/play/index.html?revision=4`,
+    createdAt: 2_000,
+    updatedAt: 2_000,
+    presentedAt: 2_000,
+  };
+  const trailingProject: SuperAgentArtifact = {
+    id: `game:${trailingGameId}@7`,
+    kind: 'game-project',
+    title: 'Trailing Other Game',
+    subtitle: 'casual · Game Studio',
+    projectId: trailingGameId,
+    scenario: 'portrait',
+    revision: '2026-12-09T14:19:05.274Z',
+    playableRevision: '7',
+    buildPhase: 'ready',
+    url: `/motion-api/games/${trailingGameId}/play/index.html?revision=7`,
+    createdAt: 2_100,
+    updatedAt: 2_100,
+    presentedAt: 2_100,
+  };
+  const completedChat: SuperAgentChat = {
+    ...sampleChat,
+    id: chatId,
+    title: 'Finished Fruit Stack',
+    intent: 'game',
+    state: 'idle',
+    // Active tab is the trailing project so openTabs.at(-1) differs from finishedReplacement.
+    activeArtifactId: trailingProject.id,
+    artifacts: [stalePlaceholder, finishedReplacement, trailingProject],
+    messages: [
+      { id: 'u1', role: 'user', text: 'Build a fruit stack game', createdAt: 500 },
+      { id: 'a1', role: 'assistant', text: 'Done.', createdAt: 2_200, status: 'completed' },
+    ],
+  };
+
+  // Player previously followed the versioned building placeholder before it collapsed into @4.
+  writeBuildWait({
+    chatId,
+    artifactId: stalePlaceholder.id,
+    title: 'Initial Draft',
+    startedAt: 500,
+    phase: 'building',
+    playedWhileWaiting: true,
+    updatedAt: 1_000,
+  });
+
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes(`${SUPER_AGENT_API}/chats/${chatId}`)) return Response.json({ conversation: completedChat });
+    if (url.includes(`${SUPER_AGENT_API}/chats`)) return Response.json({ conversations: [summarizeSuperAgentChat(completedChat)] });
+    if ((url.includes('/motion-api/games') || url.includes('/api/games')) && !url.includes('/play/')) {
+      return Response.json({
+        games: [
+          {
+            id: followedGameId,
+            title: 'Finished Fruit Stack',
+            description: 'Tile stack game',
+            genre: 'casual',
+            orientation: 'portrait',
+            multiplayer: false,
+            maxPlayers: 1,
+            status: 'ready',
+            source: 'mine',
+            playUrl: `/api/games/${followedGameId}/play/index.html`,
+            plays: 0,
+            likes: 0,
+            dislikes: 0,
+            createdAt: '2026-12-09T14:11:54.745Z',
+            updatedAt: '2026-12-09T14:19:05.225Z',
+          },
+          {
+            id: trailingGameId,
+            title: 'Trailing Other Game',
+            description: 'Second game',
+            genre: 'casual',
+            orientation: 'portrait',
+            multiplayer: false,
+            maxPlayers: 1,
+            status: 'ready',
+            source: 'mine',
+            playUrl: `/api/games/${trailingGameId}/play/index.html`,
+            plays: 0,
+            likes: 0,
+            dislikes: 0,
+            createdAt: '2026-12-09T14:12:05.000Z',
+            updatedAt: '2026-12-09T14:19:05.274Z',
+          },
+        ],
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  await act(async () => {
+    root.render(
+      <I18nProvider initialLocale="en">
+        <SuperAgentWorkspace
+          active
+          chatId={chatId}
+          onChatIdChange={vi.fn()}
+          onOpenDesignProject={vi.fn()}
+          onOpenMotionProject={vi.fn()}
+          onOpenAsset={vi.fn()}
+          onOpenBrandKit={vi.fn()}
+          onOpenAgentSettings={vi.fn()}
+          onOpenMcp={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+  });
+  await flush();
+  await flush();
+
+  // Build-wait record resolved the superseded @1 placeholder to @4 and updated to ready + final title.
+  expect(readBuildWait()).toMatchObject({
+    chatId,
+    artifactId: finishedReplacement.id,
+    phase: 'ready',
+    title: 'Finished Fruit Stack',
+  });
+
+  // Banner is shown because the viewer currently displays the trailing project, not the followed game.
+  const bannerAction = document.querySelector<HTMLButtonElement>('.om-sa-build-wait-banner .om-sa-build-wait-banner-action');
+  expect(bannerAction).not.toBeNull();
+
+  await act(async () => {
+    bannerAction!.click();
+  });
+  await flush();
+
+  // Returning to the build selects finishedReplacement (@4), not openTabs.at(-1) (trailingProject), and clears the banner.
+  expect(container.querySelector('iframe[title="Finished Fruit Stack"]')).not.toBeNull();
+  expect(container.querySelector('iframe[title="Trailing Other Game"]')).toBeNull();
+  expect(document.querySelector('.om-sa-build-wait-banner')).toBeNull();
+  expect(readBuildWait()).toBeNull();
 });

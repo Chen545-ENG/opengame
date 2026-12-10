@@ -79,6 +79,7 @@ export type RouteViewportProps = {
   showStudioBackToExplore: boolean;
   connectionEntry: McpEntry;
   studioVisit: number;
+  communityHubArrival: number;
   agentHomeVisit: number;
   studioDrafts: RefObject<Map<string, AssetDraft>>;
   skillBriefs: RefObject<Map<string, SkillParameters>>;
@@ -125,6 +126,7 @@ export function RouteViewport({
   showStudioBackToExplore,
   connectionEntry,
   studioVisit,
+  communityHubArrival,
   agentHomeVisit,
   studioDrafts,
   skillBriefs,
@@ -511,11 +513,17 @@ export function RouteViewport({
               drafts={studioDrafts}
               active={!connectionsOpen}
               destination={page.studio}
+              studioTab={page.studioTab ?? null}
+              communityHub={page.communityHub ?? null}
+              communityHubArrival={communityHubArrival}
+              onSelectStudioTab={(studioTab, communityHub = null, replace = true) =>
+                navigatePage({ studioTab, communityHub }, replace, 'keep')
+              }
               visit={studioVisit}
               hasProject={Boolean(projectId)}
               cinemaTemplateId={page.cinemaTemplate}
-              onOpenStudio={studio => navigatePage({ studio, templates: false }, false, 'from-page')}
-              onNavigate={(studio: StudioDestination, soundTab?: SoundTabId | null) =>
+              onOpenStudio={studio => navigatePage({ studio, studioTab: null, communityHub: null, templates: false }, false, 'from-page')}
+              onNavigate={(studio: StudioDestination, soundTab?: SoundTabId | null, replace = false) =>
                 navigatePage(
                   {
                     studio,
@@ -526,7 +534,7 @@ export function RouteViewport({
                         ? page.cinemaTemplate
                         : null,
                   },
-                  false,
+                  replace,
                   'keep',
                 )
               }

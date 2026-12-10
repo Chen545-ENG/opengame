@@ -78,10 +78,234 @@
 .om-home-studio img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform .3s; }
 .om-home-studio:hover img { transform: scale(1.04); }
 .om-home-studio-label { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 6px; padding: 28px 14px 12px; background: linear-gradient(transparent, var(--motion-video-overlay)); color: var(--motion-overlay-ink); font-weight: 600; font-size: 15px; }
-.om-home-model { aspect-ratio: 16/9; }
+.om-home-model { aspect-ratio: 16/10; }
 .om-home-model-label { flex-direction: column; align-items: flex-start; gap: 2px; }
 .om-home-model-label small { font-size: 11px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; opacity: .75; }
 .om-home-model-label > span { display: inline-flex; align-items: center; gap: 6px; font-size: 17px; }
+.om-home-model-featured {
+  overflow: visible;
+  background: var(--motion-neutral-n11);
+  transition: border-color .2s;
+}
+.om-home-model-featured:hover, .om-home-model-featured:focus-within { border-color: var(--motion-gold); }
+.om-home-model-featured-trigger {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.om-home-model-featured-trigger::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--motion-neutral-n11) 46%, transparent) 0%,
+    transparent 30%,
+    color-mix(in srgb, var(--motion-neutral-n11) 52%, transparent) 66%,
+    color-mix(in srgb, var(--motion-neutral-n11) 92%, transparent) 100%
+  );
+}
+.om-home-model-featured-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 42%;
+  transition: transform .35s ease;
+  pointer-events: none;
+}
+.om-home-model-featured:hover .om-home-model-featured-art { transform: scale(1.04); }
+@media (prefers-reduced-motion: reduce) {
+  .om-home-model-featured-art { transition: none; }
+  .om-home-model-featured:hover .om-home-model-featured-art { transform: none; }
+}
+.om-home-model-featured-body {
+  position: relative; z-index: 1;
+  display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-end; gap: 6px;
+  width: 100%; min-width: 0; padding: 16px 18px;
+}
+.om-home-model-featured-brand {
+  display: inline-flex;
+  align-items: center;
+  filter: drop-shadow(0 2px 10px color-mix(in srgb, var(--motion-neutral-n11) 75%, transparent));
+}
+.om-home-model-featured-brand .motion-brand-lockup {
+  height: 16px;
+  width: auto;
+}
+.om-home-model-featured-title {
+  font-size: clamp(26px, 2vw, 34px); line-height: 1.06; font-weight: 800; letter-spacing: -.02em;
+  color: var(--motion-gold);
+  text-shadow: 0 2px 14px color-mix(in srgb, var(--motion-neutral-n11) 60%, transparent);
+}
+.om-home-model-hellowan {
+  align-items: flex-end;
+  justify-content: center;
+  background: var(--motion-neutral-n11);
+  transition: border-color .2s;
+}
+.om-home-model-hellowan:hover,
+.om-home-model-hellowan:focus-visible {
+  border-color: var(--motion-brand);
+}
+.om-home-model-hellowan::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    transparent 38%,
+    color-mix(in srgb, var(--motion-neutral-n11) 68%, transparent) 82%,
+    color-mix(in srgb, var(--motion-neutral-n11) 90%, transparent) 100%
+  );
+}
+.om-home-hellowan-art,
+.om-home-hellowan-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  transition: transform .35s ease;
+  pointer-events: none;
+}
+.om-home-model-hellowan:hover .om-home-hellowan-art,
+.om-home-model-hellowan:hover .om-home-hellowan-video {
+  transform: scale(1.04);
+}
+.om-home-hellowan-lockup {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  gap: 8px;
+  padding: 0 16px 22px;
+  pointer-events: none;
+}
+.om-home-hellowan-brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 2px 10px color-mix(in srgb, var(--motion-neutral-n11) 75%, transparent));
+}
+.om-home-hellowan-brand .motion-brand-lockup {
+  height: 16px;
+  width: auto;
+}
+.om-home-model-hellowan .om-home-hellowan-wordmark {
+  position: relative;
+  inset: auto;
+  display: block;
+  width: 72%;
+  max-width: 100%;
+  height: auto;
+  object-fit: contain;
+  transition: none;
+  filter: drop-shadow(0 5px 18px color-mix(in srgb, var(--motion-neutral-n11) 75%, transparent));
+}
+.om-home-model-hellowan:hover .om-home-hellowan-wordmark {
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .om-home-hellowan-art,
+  .om-home-hellowan-video { transition: none; }
+  .om-home-model-hellowan:hover .om-home-hellowan-art,
+  .om-home-model-hellowan:hover .om-home-hellowan-video { transform: none; }
+}
+.om-home-model-seedance {
+  align-items: center;
+  justify-content: center;
+  background: var(--motion-neutral-n11);
+  transition: border-color .2s;
+}
+.om-home-model-seedance:hover,
+.om-home-model-seedance:focus-visible {
+  border-color: var(--motion-brand);
+}
+.om-home-model-seedance::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 74% 66% at 50% 54%,
+    color-mix(in srgb, var(--motion-neutral-n11) 52%, transparent) 0%,
+    color-mix(in srgb, var(--motion-neutral-n11) 18%, transparent) 68%,
+    transparent 100%
+  );
+}
+.om-home-seedance-art,
+.om-home-seedance-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  transition: transform .35s ease;
+  pointer-events: none;
+}
+.om-home-model-seedance:hover .om-home-seedance-art,
+.om-home-model-seedance:hover .om-home-seedance-video {
+  transform: scale(1.04);
+}
+.om-home-seedance-lockup {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  gap: 10px;
+  padding: 20px 16px 8px;
+  pointer-events: none;
+}
+.om-home-seedance-brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 2px 10px color-mix(in srgb, var(--motion-neutral-n11) 75%, transparent));
+}
+.om-home-seedance-brand .motion-brand-lockup {
+  height: 15px;
+  width: auto;
+}
+.om-home-model-seedance .om-home-seedance-wordmark {
+  position: relative;
+  inset: auto;
+  display: block;
+  width: 52%;
+  max-width: 100%;
+  height: auto;
+  object-fit: contain;
+  transition: none;
+  filter: drop-shadow(0 6px 20px color-mix(in srgb, var(--motion-neutral-n11) 70%, transparent));
+}
+.om-home-model-seedance:hover .om-home-seedance-wordmark {
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .om-home-seedance-art,
+  .om-home-seedance-video { transition: none; }
+  .om-home-model-seedance:hover .om-home-seedance-art,
+  .om-home-model-seedance:hover .om-home-seedance-video { transform: none; }
+}
 
 /* Template shelves on home: more cards per screen than inside a studio */
 .om-home-templates > .om-explore-shelf + .om-explore-shelf { margin-top: 40px; }

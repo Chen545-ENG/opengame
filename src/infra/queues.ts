@@ -18,6 +18,7 @@ import {
   type RenderExportJobName,
   type RenderExportPayloadMap,
 } from '../contracts/jobs.ts';
+import type { LensSerializedContext } from '@powerformer/lens/node';
 import { createRedisClient } from './redis.ts';
 
 export const QUEUE_DEFAULT_JOB_OPTIONS: Readonly<Record<QueueName, JobsOptions>> = {
@@ -47,32 +48,73 @@ export const QUEUE_DEFAULT_JOB_OPTIONS: Readonly<Record<QueueName, JobsOptions>>
   },
 };
 
+export const TRACE_CARRIER_FIELD = '_trace' as const;
+
+export type QueueTraceCarrier = LensSerializedContext | Readonly<Record<string, unknown>>;
+
+/**
+ * Strips the reserved `_trace` correlation envelope from a BullMQ job payload before strict
+ * Zod validation, returning both the extracted carrier and the clean business payload.
+ */
+export function extractTraceCarrier(raw: unknown): {
+  carrier: QueueTraceCarrier | null;
+  payload: unknown;
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { carrier: null, payload: raw };
+  }
+  const record = raw as Record<string, unknown>;
+  if (!(TRACE_CARRIER_FIELD in record)) {
+    return { carrier: null, payload: raw };
+  }
+  const { [TRACE_CARRIER_FIELD]: rawCarrier, ...rest } = record;
+  const carrier =
+    rawCarrier && typeof rawCarrier === 'object' && !Array.isArray(rawCarrier)
+      ? (rawCarrier as QueueTraceCarrier)
+      : null;
+  return { carrier, payload: rest };
+}
+
+/**
+ * Attaches a non-empty Lens correlation carrier to a validated job payload under `_trace`
+ * without mutating the caller's object.
+ */
+export function attachTraceCarrier<T extends Record<string, unknown>>(
+  payload: T,
+  carrier: QueueTraceCarrier | null | undefined,
+): T {
+  if (!carrier || Object.keys(carrier).length === 0) {
+    return payload;
+  }
+  return { ...payload, [TRACE_CARRIER_FIELD]: carrier };
+}
+
 export function validateMediaIngestPayload<K extends MediaIngestJobName>(
   name: K,
   payload: unknown,
 ): MediaIngestPayloadMap[K] {
-  return mediaIngestJobSchemas[name].parse(payload) as MediaIngestPayloadMap[K];
+  return mediaIngestJobSchemas[name].parse(extractTraceCarrier(payload).payload) as MediaIngestPayloadMap[K];
 }
 
 export function validateMediaGeneratePayload<K extends MediaGenerateJobName>(
   name: K,
   payload: unknown,
 ): MediaGeneratePayloadMap[K] {
-  return mediaGenerateJobSchemas[name].parse(payload) as MediaGeneratePayloadMap[K];
+  return mediaGenerateJobSchemas[name].parse(extractTraceCarrier(payload).payload) as MediaGeneratePayloadMap[K];
 }
 
 export function validateRenderExportPayload<K extends RenderExportJobName>(
   name: K,
   payload: unknown,
 ): RenderExportPayloadMap[K] {
-  return renderExportJobSchemas[name].parse(payload) as RenderExportPayloadMap[K];
+  return renderExportJobSchemas[name].parse(extractTraceCarrier(payload).payload) as RenderExportPayloadMap[K];
 }
 
 export function validateBlobGcPayload<K extends BlobGcJobName>(
   name: K,
   payload: unknown,
 ): BlobGcPayloadMap[K] {
-  return blobGcJobSchemas[name].parse(payload) as BlobGcPayloadMap[K];
+  return blobGcJobSchemas[name].parse(extractTraceCarrier(payload).payload) as BlobGcPayloadMap[K];
 }
 
 export function buildRenderThumbnailJobId(
@@ -151,6 +193,19 @@ export function buildLibraryMoveJobId(workspaceId: string, versionId: string): s
   return `libmove__${workspaceId}__${versionId}`;
 }
 
+export function buildLibraryCopyJobId(workspaceId: string, sourceId: string): string {
+  return `libcopy__${workspaceId}__${sourceId}`;
+}
+
+/**
+ * Retries of a `library_copy` job (OPEND-6773): about an hour in all, so a Shelf restart or rollout does not keep a
+ * committed project upload out of the library. Nothing else queues the copy again once it fails.
+ */
+export const LIBRARY_COPY_JOB_OPTIONS = {
+  attempts: 8,
+  backoff: { type: 'exponential', delay: 30_000 },
+} as const satisfies JobsOptions;
+
 export function buildVideoSpriteJobId(workspaceId: string, sha256: string): string {
   return `sprite__${workspaceId}__${sha256}`;
 }
@@ -168,6 +223,11 @@ export function buildAssetReadJobId(workspaceId: string, versionId: string, sele
   return `read__${workspaceId}__${versionId}__${key}`;
 }
 
+/** One `export_archive` job per export: a retry after a failure, or after a lost reply, runs the same save again. */
+export function buildExportArchiveJobId(archiveJobId: string): string {
+  return `exportarchive__${archiveJobId}`;
+}
+
 const DERIVED_DEDUPE_JOB_PREFIXES = ['probe__', 'imgthumb__', 'sprite__', 'waveform__', 'proxy__'] as const;
 
 function isDerivedDedupeJobId(jobId: string | undefined): boolean {
@@ -176,7 +236,7 @@ function isDerivedDedupeJobId(jobId: string | undefined): boolean {
 
 /** Retained states that a re-enqueue clears; a finished asset read keeps its result for the next read. */
 function staleRetainedStates(jobId: string | undefined): string[] {
-  if (isDerivedDedupeJobId(jobId)) return ['completed', 'failed'];
+  if (isDerivedDedupeJobId(jobId) || jobId?.startsWith('exportarchive__')) return ['completed', 'failed'];
   return jobId?.startsWith('read__') ? ['failed'] : [];
 }
 
@@ -184,6 +244,7 @@ function defaultMediaIngestPriority(name: MediaIngestJobName): number {
   switch (name) {
     case 'upload_commit':
     case 'url_fetch':
+    case 'export_archive':
       return 1;
     case 'media_probe':
       return 2;
@@ -199,11 +260,18 @@ function defaultMediaIngestPriority(name: MediaIngestJobName): number {
       return 5;
     case 'shelf_index':
       return 6;
+    case 'library_copy':
+      return 7;
     case 'library_move':
       return 8;
     case 'generate_preview_proxy':
       return 10;
   }
+}
+
+export interface QueueServiceOptions {
+  /** Optional provider returning a Lens correlation carrier attached to every enqueued job under `_trace`. */
+  readonly getTraceCarrier?: () => QueueTraceCarrier | null | undefined;
 }
 
 const MAX_MEDIA_INGEST_WAITERS = 256;
@@ -215,10 +283,12 @@ export class QueueService {
   readonly blobGc: Queue;
   private readonly redisUrl: string;
   private readonly connection: Redis;
+  private readonly getTraceCarrier?: () => QueueTraceCarrier | null | undefined;
   private mediaIngestEvents?: { events: QueueEvents; close: () => Promise<void> };
 
-  constructor(redisUrl: string) {
+  constructor(redisUrl: string, options: QueueServiceOptions = {}) {
     this.redisUrl = redisUrl;
+    this.getTraceCarrier = options.getTraceCarrier;
     this.connection = createRedisClient(redisUrl, 'bullmq');
 
     this.mediaIngest = new Queue(QUEUE_NAMES.mediaIngest, {
@@ -279,6 +349,10 @@ export class QueueService {
                     })()
                 : name === 'library_move'
                   ? buildLibraryMoveJobId(validated.workspaceId, (validated as MediaIngestPayloadMap['library_move']).versionId)
+                : name === 'export_archive'
+                  ? buildExportArchiveJobId((validated as MediaIngestPayloadMap['export_archive']).jobId)
+                : name === 'library_copy'
+                  ? buildLibraryCopyJobId(validated.workspaceId, (validated as MediaIngestPayloadMap['library_copy']).sourceId)
                 : 'jobId' in validated && typeof validated.jobId === 'string'
                   ? validated.jobId
                   : undefined;
@@ -296,8 +370,9 @@ export class QueueService {
       }
     }
     const defaultPriority = defaultMediaIngestPriority(name);
-    return this.mediaIngest.add(name, validated, {
+    return this.mediaIngest.add(name, attachTraceCarrier(validated, this.getTraceCarrier?.()), {
       priority: defaultPriority,
+      ...(name === 'library_copy' ? LIBRARY_COPY_JOB_OPTIONS : {}),
       ...options,
       ...(jobId ? { jobId } : {}),
     });
@@ -322,7 +397,7 @@ export class QueueService {
         }
       }
     }
-    return this.mediaGenerate.add(name, validated, {
+    return this.mediaGenerate.add(name, attachTraceCarrier(validated, this.getTraceCarrier?.()), {
       ...options,
       jobId,
       attempts: 1,
@@ -367,7 +442,7 @@ export class QueueService {
         }
       }
     }
-    return this.renderExport.add(name, validated, {
+    return this.renderExport.add(name, attachTraceCarrier(validated, this.getTraceCarrier?.()), {
       priority: defaultPriority,
       ...options,
       jobId,
@@ -381,7 +456,7 @@ export class QueueService {
     options?: JobsOptions,
   ) {
     const validated = validateBlobGcPayload(name, payload);
-    return this.blobGc.add(name, validated, options);
+    return this.blobGc.add(name, attachTraceCarrier(validated, this.getTraceCarrier?.()), options);
   }
 
   async scheduleBlobGcRepeatable(graceSeconds: number = DEFAULT_BLOB_GC_GRACE_SECONDS): Promise<void> {
