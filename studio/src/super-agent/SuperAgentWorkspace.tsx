@@ -795,6 +795,7 @@ export function SuperAgentWorkspace({
     contextTags?: SuperAgentContextTag[];
     mode?: SuperAgentCreationModeId;
     designModule?: SuperAgentDesignModuleId;
+    motionOptions?: SuperAgentHandoffPayload['motionOptions'];
   } | null>(null);
   const [gameTemplateSeed, setGameTemplateSeed] = useState<{ id: number; game: GameCard } | null>(null);
   // The copy the remix panel's "make it mine" just made, so the next prompt edits it in place.
@@ -1734,6 +1735,7 @@ export function SuperAgentWorkspace({
       ...(payload.contextTags?.length ? { contextTags: payload.contextTags } : {}),
       mode: payload.mode,
       ...(payload.designModule ? { designModule: payload.designModule } : {}),
+      ...(payload.motionOptions ? { motionOptions: payload.motionOptions } : {}),
     });
 
     if (payload.initialArtifact) {
