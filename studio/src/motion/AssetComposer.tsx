@@ -172,6 +172,10 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
   const modelId = studio?.destination.model ?? draft.model;
   const [busy, setBusy] = useState(false), [agentSending, setAgentSending] = useState(false);
   const [parameterDrafts, setParameterDrafts] = useState<Record<string, ParameterDraft>>({});
+  useEffect(() => {
+    if (!draft.shotPreferences || draft.parameters) return;
+    setParameterDrafts(current => (Object.keys(current).length ? {} : current));
+  }, [draft.shotPreferences?.aspect, draft.shotPreferences?.duration, draft.parameters]);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [syncing, setSyncing] = useState(false);
@@ -237,11 +241,24 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
   );
   const isLockedHighRes = (value: string) => highResLockedForPlan && /^(2k|4k|2160p|1440p)$/i.test(value.trim());
   const capabilityMaxReferences = scene?.id === 'text-to-video' ? undefined : activeCapability?.input.maxReferences;
+  const parameterModel = selected ?? (nb3Blocked || studio?.guestPreview || (!gateway?.mode && !cloudMediaLocked) ? preferred : undefined);
   const maximumReferences = selected
     ? Math.min(modelReferenceLimit(selected), featureRule?.maxReferences ?? Infinity, capabilityMaxReferences ?? Infinity)
     : 0;
+  const previewReferences = parameterModel
+    ? Math.min(modelReferenceLimit(parameterModel), featureRule?.maxReferences ?? Infinity, capabilityMaxReferences ?? Infinity)
+    : 0;
+  const preferredReferences = preferred
+    ? Math.min(modelReferenceLimit(preferred), featureRule?.maxReferences ?? Infinity, capabilityMaxReferences ?? Infinity)
+    : 0;
   const attachableReferences = scene ? attachableReferenceLimit(resolvedModels, scene, runtimeCapabilities) : maximumReferences;
-  const showReferenceSection = Boolean(scene && (needsImage(scene) || ((scene.modality === 'image' || scene.modality === 'video' || Boolean(videoFeature)) && maximumReferences > 0)));
+  const showReferenceSection = Boolean(
+    scene && (
+      needsImage(scene)
+      || ((scene.modality === 'image' || scene.modality === 'video' || Boolean(videoFeature))
+        && (maximumReferences > 0 || previewReferences > 0 || (isVideoSidebar && (preferredReferences > 0 || cloudMediaLocked))))
+    ),
+  );
   const gridReferences = Boolean(mediaWorkspace && attachableReferences > 1);
   const [videoMediaMode, setVideoMediaMode] = useState<'reference' | 'frames'>(() => {
     if (draft.references.some(item => item.reference.role === 'first_frame' || item.reference.role === 'last_frame')) return 'frames';
@@ -255,14 +272,21 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
   const [batchCount, setBatchCount] = useState(() => clampedBatchCount(draft.batchCount));
   const prevSceneIdRef = useRef(scene?.id);
   useEffect(() => {
+    setBatchCount(clampedBatchCount(draft.batchCount));
+  }, [scene?.id, draft.batchCount]);
+  useEffect(() => {
     if (prevSceneIdRef.current === scene?.id) return;
     prevSceneIdRef.current = scene?.id;
     dragDepth.current = 0;
     setDraggingFiles(false);
-    setVideoMediaMode(scene?.id === 'image-to-video' ? 'frames' : 'reference');
+    setVideoMediaMode(
+      scene?.id === 'image-to-video'
+        || draft.references.some(item => item.reference.role === 'first_frame' || item.reference.role === 'last_frame')
+        ? 'frames'
+        : 'reference',
+    );
     setMentionOpen(false);
-    setBatchCount(clampedBatchCount(draft.batchCount));
-  }, [scene?.id, draft.batchCount]);
+  }, [scene?.id]);
   useEffect(() => {
     if (draft.target) setBatchCount(1);
   }, [draft.target]);
@@ -297,7 +321,6 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
       modelLimit: currentModelLimit,
     };
   }, [draft.references.length, featureMode, onInfo, scene?.id, selected, t]);
-  const parameterModel = selected ?? (nb3Blocked || studio?.guestPreview || (!gateway?.mode && !cloudMediaLocked) ? preferred : undefined);
   const videoSupportsEndFrame = Boolean(
     isVideoSidebar && parameterModel?.modality === 'video' && modelCapabilities(parameterModel).video.lastFrame,
   );
@@ -552,17 +575,24 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
         const createdJobs = settled
           .filter((item): item is PromiseFulfilledResult<{ job: GenerationJob }> => item.status === 'fulfilled')
           .map(item => item.value.job);
-        const firstFailure = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected')?.reason;
+        const rejectedReasons = settled
+          .filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+          .map(item => item.reason);
+        const primaryFailure = rejectedReasons.find(reason => Boolean(detectMonetizationGateFromError(reason))) ?? rejectedReasons[0];
         if (createdJobs.length > 0) {
           for (const job of createdJobs) trackNb3GiftJob(job.id, jobScope);
           if (mounted.current) {
             setDraft(current => current === draft ? { ...current, model: selected.id, parameters: { ...parameters.values, ...parsed }, source: undefined } : current);
             for (const job of createdJobs) onCreated(job);
-            if (firstFailure) onError((firstFailure as Error).message);
+            if (primaryFailure) {
+              const gate = detectMonetizationGateFromError(primaryFailure as { status?: number; code?: string; message?: string });
+              if (gate) openMonetizationGate({ ...gate, pageName: trackingPage, studioId: effectiveStudioId, modality: draft.modality });
+              else onError((primaryFailure as Error).message);
+            }
           }
           tracking.reportAssetGenerationSubmit(draft.modality, 'success', draft.references.length, Boolean(draft.target), studioContext, sourceContext);
-        } else if (firstFailure) {
-          throw firstFailure;
+        } else if (primaryFailure) {
+          throw primaryFailure;
         }
       }
     } catch (error) {
@@ -723,6 +753,152 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
   const defaultVideoHint = isVideoSidebar && !promptOptional && (scene?.id === 'text-to-video' || scene?.id === 'image-to-video')
     ? 'Describe subject motion, camera movement, and mood. Type @ to reference media…'
     : undefined;
+  const dockComposerRef = useRef<HTMLElement>(null);
+  const dockRectRef = useRef<{ width: number; height: number } | null>(null);
+  const prevDockCollapsedRef = useRef(dockCollapsed);
+  const dockAnimsRef = useRef<Animation[]>([]);
+  const captureDockSurfaceRect = () => {
+    const surface = dockComposerRef.current?.querySelector<HTMLElement>('.om-image-dock-pill, .om-image-dock-card');
+    if (!surface) return;
+    const rect = surface.getBoundingClientRect();
+    if (rect.width >= 8 && rect.height >= 8) {
+      dockRectRef.current = { width: rect.width, height: rect.height };
+    }
+  };
+  useLayoutEffect(() => {
+    if (!isDock) {
+      prevDockCollapsedRef.current = dockCollapsed;
+      dockRectRef.current = null;
+      return;
+    }
+    const composer = dockComposerRef.current;
+    const surface = composer?.querySelector<HTMLElement>(dockCollapsed ? '.om-image-dock-pill' : '.om-image-dock-card') ?? null;
+    if (!composer || !surface) {
+      prevDockCollapsedRef.current = dockCollapsed;
+      return;
+    }
+    const prevCollapsed = prevDockCollapsedRef.current;
+    prevDockCollapsedRef.current = dockCollapsed;
+    for (const anim of dockAnimsRef.current) anim.cancel();
+    dockAnimsRef.current = [];
+    const prevRect = dockRectRef.current;
+    const nextRect = surface.getBoundingClientRect();
+    const reduceMotion = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const shouldAnimate = prevCollapsed !== dockCollapsed
+      && !reduceMotion
+      && typeof surface.animate === 'function'
+      && Boolean(prevRect && prevRect.width >= 8 && prevRect.height >= 8 && nextRect.width >= 8 && nextRect.height >= 8);
+    if (shouldAnimate && prevRect) {
+      const anims: Animation[] = [];
+      const prevOverflow = surface.style.overflow;
+      surface.style.overflow = 'hidden';
+      const maxMorphWidth = Math.max(prevRect.width, nextRect.width);
+      const computed = getComputedStyle(surface);
+      const cardRadius = dockCollapsed ? '18px' : (computed.borderRadius || '18px');
+      const targetPadTop = computed.paddingTop || '12px';
+      const targetPadBottom = computed.paddingBottom || '12px';
+      const surfaceAnim = dockCollapsed
+        ? surface.animate([
+            {
+              width: `${prevRect.width}px`,
+              maxWidth: `${maxMorphWidth}px`,
+              height: `${prevRect.height}px`,
+              borderRadius: cardRadius,
+              opacity: 0.96,
+            },
+            {
+              width: `${nextRect.width}px`,
+              maxWidth: `${maxMorphWidth}px`,
+              height: `${nextRect.height}px`,
+              borderRadius: '999px',
+              opacity: 1,
+            },
+          ], { duration: 340, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' })
+        : surface.animate([
+            {
+              width: `${prevRect.width}px`,
+              height: `${prevRect.height}px`,
+              borderRadius: '999px',
+              paddingTop: '0px',
+              paddingBottom: '0px',
+              transform: 'translateY(2px)',
+            },
+            {
+              width: `${nextRect.width}px`,
+              height: `${nextRect.height}px`,
+              borderRadius: cardRadius,
+              paddingTop: targetPadTop,
+              paddingBottom: targetPadBottom,
+              transform: 'translateY(0)',
+            },
+          ], { duration: 380, easing: 'cubic-bezier(0.18, 0.95, 0.3, 1)' });
+      const restoreOverflow = () => { surface.style.overflow = prevOverflow; };
+      surfaceAnim.onfinish = restoreOverflow;
+      surfaceAnim.oncancel = restoreOverflow;
+      anims.push(surfaceAnim);
+
+      const inner = composer.querySelector<HTMLElement>(dockCollapsed ? '.om-dock-pill-inner' : '.om-dock-body');
+      if (inner && typeof inner.animate === 'function') {
+        anims.push(inner.animate(
+          dockCollapsed
+            ? [
+                { opacity: 0, transform: 'translateY(4px) scale(0.92)' },
+                { opacity: 1, transform: 'translateY(0) scale(1)' },
+              ]
+            : [
+                { opacity: 0, transform: 'translateY(10px) scale(0.98)' },
+                { opacity: 1, transform: 'translateY(0) scale(1)' },
+              ],
+          {
+            duration: dockCollapsed ? 240 : 280,
+            delay: dockCollapsed ? 75 : 70,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'backwards',
+          },
+        ));
+      }
+
+      if (!dockCollapsed) {
+        const floatingRails = composer.querySelectorAll<HTMLElement>('.om-image-dock-scenes, .om-dock-above-tray');
+        floatingRails.forEach((rail, idx) => {
+          if (typeof rail.animate !== 'function') return;
+          anims.push(rail.animate([
+            { opacity: 0, transform: 'translateY(18px) scale(0.94)' },
+            { opacity: 1, transform: 'translateY(0) scale(1)' },
+          ], {
+            duration: 320,
+            delay: 75 + idx * 25,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'backwards',
+          }));
+        });
+      }
+      dockAnimsRef.current = anims;
+    }
+    if (nextRect.width >= 8 && nextRect.height >= 8) {
+      dockRectRef.current = { width: nextRect.width, height: nextRect.height };
+    }
+    if (typeof ResizeObserver === 'undefined') {
+      return () => {
+        for (const anim of dockAnimsRef.current) anim.cancel();
+        dockAnimsRef.current = [];
+      };
+    }
+    const ro = new ResizeObserver(() => {
+      const r = surface.getBoundingClientRect();
+      if (r.width >= 8 && r.height >= 8) {
+        dockRectRef.current = { width: r.width, height: r.height };
+      }
+    });
+    ro.observe(surface);
+    return () => {
+      ro.disconnect();
+      for (const anim of dockAnimsRef.current) anim.cancel();
+      dockAnimsRef.current = [];
+    };
+  }, [isDock, dockCollapsed]);
   // Auto-grow the floating Image dock prompt upward as the user types multi-line descriptions.
   useLayoutEffect(() => {
     const el = promptRef.current;
@@ -959,64 +1135,82 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
       {gateway && modelId && !selected && !unconfiguredPreferred && !featureWithoutModels && !accountNotIncluded && !cloudModelsUnavailable && <p className="om-muted" role="status">{scene && <strong>{gateway.models.find(model => model.id === modelId)?.label ?? modelId} · </strong>}{t('This task’s model is unavailable. Choose a model to continue.')}</p>}
   </>;
   const pickerLayout = isVideoSidebar ? 'video-hero' : isDock ? 'dock' : 'default';
-  const modelPicker = studio?.guestPreview
-    ? <GenerationModelPickers models={compatible} preferred={preferred} modelHeading={studioModelHeading} disabled={!compatible.length} onChoose={chooseModel} />
+  const hasModelPicker = Boolean(
+    !studio?.guestPreview
+    && !(hostedGuest && cloudMediaLocked)
+    && gateway
+    && !failed
+    && !cloudModelsUnavailable
+    && (studio ? compatible.length > 0 : choices.length > 0),
+  );
+  const modelPickerNotice = !studio?.guestPreview && !(hostedGuest && cloudMediaLocked) && !hasModelPicker && !failed && gateway
+    ? (nb3Notice ? null
+      : cloudUpgradeNeeded ? subscriptionNotice
+        : cloudFeatureUnavailable ? cloudFeatureNotice
+          : openDesignMissing ? openDesignSetup
+            : accountNotIncluded ? null : manageProvidersNotice)
+    : undefined;
+  const modelPickerControl = studio?.guestPreview
+    ? (isVideoSidebar
+      ? <CreationModelPicker models={compatible} providers={gateway?.status.providers ?? []} selected={preferred} appearance={formAppearance} layout="video-hero" active={active}
+        hideProvider
+        modelHeading={studioModelHeading} disabled={!compatible.length} onChoose={chooseModel} popupClassName={formPopupClass} />
+      : <GenerationModelPickers models={compatible} preferred={preferred} modelHeading={studioModelHeading} layout={isDock ? 'dock' : 'default'} disabled={!compatible.length} onChoose={chooseModel} />)
     : hostedGuest && cloudMediaLocked ? null
-    : gateway && !failed && !cloudModelsUnavailable && (studio ? compatible.length > 0 : choices.length > 0) ? (studio
-    ? <CreationModelPicker models={compatible} providers={gateway.status.providers} selected={preferred} appearance={formAppearance} layout={pickerLayout} active={active}
-      hideProvider={unifiedCloudOnly}
-      accountPrompt={accountPrompt} providerNotice={isDock ? undefined : providerNotice} providerHeading={providerHeading} modelHeading={studioModelHeading} disabled={busy} onChoose={chooseModel}
-      onLockedModelClick={lockedModel => {
-        const entryId = newCampaignEntryId();
-        trackV2ElementClicked(
-          {
-            page: mapCreativePageToV2Page(trackingPage),
-            area: 'entitlement_gate',
-            element: hostedGuest ? 'sign_in' : 'upgrade',
-            hook_id: 'model_switcher_gate',
-            entry_id: entryId,
-          },
-          { studio: effectiveStudioId },
-        );
-        if (hostedGuest) {
-          const savedDraft = Boolean(autoSubmitDraftKey && !draft.target);
-          if (savedDraft && autoSubmitDraftKey) {
-            savePersistedStudioDraft(autoSubmitDraftKey, { ...draft, model: lockedModel.id });
-          }
-          saveUpgradeIntent(
-            { hookId: 'model_picker_upgrade', entryId, studioId: effectiveStudioId, modality: draft.modality },
-            'upgrade_sign_in_retry',
+    : hasModelPicker ? (studio
+      ? <CreationModelPicker models={compatible} providers={gateway!.status.providers} selected={preferred} appearance={formAppearance} layout={pickerLayout} active={active}
+        hideProvider={unifiedCloudOnly || cloudWeb || !modelProvidersEnabled}
+        accountPrompt={accountPrompt} providerNotice={isDock ? undefined : providerNotice} providerHeading={providerHeading} modelHeading={studioModelHeading} disabled={busy} onChoose={chooseModel}
+        onLockedModelClick={lockedModel => {
+          const entryId = newCampaignEntryId();
+          trackV2ElementClicked(
+            {
+              page: mapCreativePageToV2Page(trackingPage),
+              area: 'entitlement_gate',
+              element: hostedGuest ? 'sign_in' : 'upgrade',
+              hook_id: 'model_switcher_gate',
+              entry_id: entryId,
+            },
+            { studio: effectiveStudioId },
           );
-          openEntitlementModal({
-            mode: 'guest',
-            hookId: 'model_picker_upgrade',
+          if (hostedGuest) {
+            const savedDraft = Boolean(autoSubmitDraftKey && !draft.target);
+            if (savedDraft && autoSubmitDraftKey) {
+              savePersistedStudioDraft(autoSubmitDraftKey, { ...draft, model: lockedModel.id });
+            }
+            saveUpgradeIntent(
+              { hookId: 'model_picker_upgrade', entryId, studioId: effectiveStudioId, modality: draft.modality },
+              'upgrade_sign_in_retry',
+            );
+            openEntitlementModal({
+              mode: 'guest',
+              hookId: 'model_picker_upgrade',
+              entryId,
+              preferPopup: true,
+              draftPreserved: savedDraft && Boolean(draft.prompt.trim()),
+              returnTo: currentReturnToPath(),
+              attribution: { studioId: effectiveStudioId, modality: draft.modality },
+            });
+            return;
+          }
+          openBalanceGate({
+            reason: 'plan_not_included',
+            pageName: trackingPage,
+            studioId: effectiveStudioId,
+            modality: draft.modality,
             entryId,
-            preferPopup: true,
-            draftPreserved: savedDraft && Boolean(draft.prompt.trim()),
-            returnTo: currentReturnToPath(),
-            attribution: { studioId: effectiveStudioId, modality: draft.modality },
+            hookId: 'model_picker_upgrade',
           });
-          return;
-        }
-        openBalanceGate({
-          reason: 'plan_not_included',
-          pageName: trackingPage,
-          studioId: effectiveStudioId,
-          modality: draft.modality,
-          entryId,
-          hookId: 'model_picker_upgrade',
-        });
-      }}
-      popupClassName={formPopupClass} onManageProviders={modelProvidersEnabled ? openModelSettings : undefined} onConfigureProvider={configureProvider} />
-    : <GenerationModelPickers models={choices} preferred={preferred} modelHeading={modelHeading} disabled={busy} onChoose={chooseModel} />) : <>
-    {!isDock && modelHeading}
-    {failed
+        }}
+        popupClassName={formPopupClass} onManageProviders={modelProvidersEnabled ? openModelSettings : undefined} onConfigureProvider={configureProvider} />
+      : <GenerationModelPickers models={choices} preferred={preferred} modelHeading={modelHeading} layout={isDock ? 'dock' : 'default'} disabled={busy} onChoose={chooseModel} />)
+    : failed
       ? <Button variant="ghost" className="om-button h-auto" onClick={retry}><RemixIcon name="refresh-line" size={16} />{t('Retry loading models')}</Button>
-      : !gateway ? <Skeleton className="om-asset-model-skeleton" />
-        : nb3Notice ? null : cloudUpgradeNeeded ? subscriptionNotice
-          : cloudFeatureUnavailable ? cloudFeatureNotice
-            : openDesignMissing ? openDesignSetup
-              : accountNotIncluded ? null : manageProvidersNotice}
+      : !gateway ? <Skeleton className="om-asset-model-skeleton" /> : null;
+  const modelPicker = (studio?.guestPreview || hasModelPicker) ? modelPickerControl : <>
+    {!isDock && modelHeading}
+    {modelPickerControl}
+    {modelPickerNotice}
   </>;
   const modelNotice = !nb3Blocked && (unknownReferences || cloudModelMissing) ? <p className="om-muted" role="status">{unknownReferences && t('Image editing capability is unknown. Sync models to check reference support.')} <Button variant="ghost" className="om-button h-auto" disabled={syncing} onClick={() => void syncModels()}>{t(syncing ? 'Working…' : 'Sync models')}</Button></p> : selected && draft.references.length > 0 && <p className="om-muted">{t(maximumReferences ? draft.modality === 'video' ? (maximumReferences > 1 ? 'Supports first & end frames or up to {count} reference images.' : 'This video model uses one image as its first frame.') : 'This model edits up to {count} image references.' : 'This model cannot use asset references. Choose an image model that supports editing, or remove the references.', { count: maximumReferences })}</p>;
   const parametersLayout = isVideoSidebar ? 'video-strip' : isDock ? 'image-dock' : 'default';
@@ -1375,10 +1569,13 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
     if (dockCollapsed) {
       const pillPreview = draft.prompt.trim() || t(scene?.label ?? 'Create image');
       const pillModel = parameterModel ? modelFamilyLabel(parameterModel) : undefined;
-      return <aside className="om-asset-composer om-creation-surface om-image-dock-composer" data-active={active} data-mode={mode} data-layout="dock"
+      return <aside ref={dockComposerRef} className="om-asset-composer om-creation-surface om-image-dock-composer" data-active={active} data-mode={mode} data-layout="dock"
         data-collapsed="true" data-form-surface="subtle" aria-label={t('Create asset')}
         onDragEnter={event => {
-          if (hasFileTransfer(event.dataTransfer)) onDockCollapsedChange?.(false);
+          if (hasFileTransfer(event.dataTransfer)) {
+            captureDockSurfaceRect();
+            onDockCollapsedChange?.(false);
+          }
         }}
         onDragOver={handleComposerDragOver} onDrop={handleComposerDrop}>
         <Button
@@ -1386,18 +1583,21 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
           className="om-image-dock-pill"
           aria-label={t('Expand composer')}
           onClick={() => {
+            captureDockSurfaceRect();
             onDockCollapsedChange?.(false);
-            window.requestAnimationFrame(() => promptRef.current?.focus());
+            window.requestAnimationFrame(() => promptRef.current?.focus({ preventScroll: true }));
           }}
         >
-          <RemixIcon name="sparkling-line" size={15} className="om-dock-pill-spark" />
-          <span className="om-dock-pill-text">{pillPreview}</span>
-          {draft.references.length > 0 && (
-            <span className="om-dock-pill-refs" aria-hidden="true">@{draft.references.length}</span>
-          )}
-          {pillModel && <span className="om-dock-pill-model">{pillModel}</span>}
-          <span className="om-dock-pill-expand" aria-hidden="true">
-            <RemixIcon name="arrow-down-s-line" size={16} />
+          <span className="om-dock-pill-inner">
+            <RemixIcon name="sparkling-line" size={15} className="om-dock-pill-spark" />
+            <span className="om-dock-pill-text">{pillPreview}</span>
+            {draft.references.length > 0 && (
+              <span className="om-dock-pill-refs" aria-hidden="true">@{draft.references.length}</span>
+            )}
+            {pillModel && <span className="om-dock-pill-model">{pillModel}</span>}
+            <span className="om-dock-pill-expand" aria-hidden="true">
+              <RemixIcon name="arrow-down-s-line" size={16} />
+            </span>
           </span>
         </Button>
       </aside>;
@@ -1414,10 +1614,10 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
         || (gateway && modelId && !selected && !unconfiguredPreferred && !featureWithoutModels && !accountNotIncluded && !cloudModelsUnavailable)
       )),
     );
-    const hasDockNotices = !hostedGuest && Boolean(providerNotice || hasSetupContent || unknownReferences || cloudModelMissing);
+    const hasDockNotices = !hostedGuest && Boolean(providerNotice || hasSetupContent || modelPickerNotice || unknownReferences || cloudModelMissing);
     const hasDockAboveTray = Boolean(hasDockNotices || hasDockCapabilityControls || showDockReferenceStrip);
     const showCollapseHandle = Boolean(canCollapseDock && onDockCollapsedChange);
-    return <aside className="om-asset-composer om-creation-surface om-image-dock-composer" data-active={active} data-mode={mode} data-layout="dock"
+    return <aside ref={dockComposerRef} className="om-asset-composer om-creation-surface om-image-dock-composer" data-active={active} data-mode={mode} data-layout="dock"
       data-form-surface="subtle" aria-label={t('Create asset')}
       onDragOver={handleComposerDragOver} onDrop={handleComposerDrop}>
       {(dockHeader || showCollapseHandle) && (
@@ -1430,7 +1630,10 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
                 className="om-dock-collapse-btn"
                 aria-label={t('Collapse composer')}
                 icon={<RemixIcon name="arrow-down-s-line" size={16} />}
-                onClick={() => onDockCollapsedChange?.(true)}
+                onClick={() => {
+                  captureDockSurfaceRect();
+                  onDockCollapsedChange?.(true);
+                }}
               />
             </Tooltip>
           )}
@@ -1441,6 +1644,7 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
           {hasDockCapabilityControls && <div className="om-dock-capability-bar">{renderCapabilityControls()}</div>}
           {showDockReferenceStrip && renderReferenceSection()}
           {!hostedGuest && providerNotice}
+          {!hostedGuest && modelPickerNotice && <div className="om-creation-model om-dock-model-notice">{modelPickerNotice}</div>}
           {!hostedGuest && hasSetupContent && setup}
           {!hostedGuest && (unknownReferences || cloudModelMissing) && modelNotice}
         </div>
@@ -1485,7 +1689,7 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
                   />
                 </Tooltip>
               )}
-              <div className="om-creation-model om-dock-model-slot">{modelPicker}</div>
+              {modelPickerControl && <div className="om-creation-model om-dock-model-slot">{modelPickerControl}</div>}
               {generationSettings}
             </div>
             <div className="om-dock-actions">
