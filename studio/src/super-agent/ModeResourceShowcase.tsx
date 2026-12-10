@@ -615,7 +615,11 @@ function buildImageCardsByCategory(category: string, isZh: boolean): CuratedShow
       poster: item.example.poster,
       posterPosition: item.example.posterPosition,
       prompt: item.example.prompt,
-      optionsPatch: { imageScene: isEdit ? 'image-edit' : 'text-to-image' },
+      optionsPatch: {
+        imageScene: isEdit ? 'image-edit' : 'text-to-image',
+        imageModelId: 'gpt-image-2.6-flare',
+        imageParams: {},
+      },
       ...(isEdit
         ? {
             referenceImage: {
@@ -768,7 +772,7 @@ function buildCinemaCardsByCategory(
       seconds: tpl.duration,
       poster: tpl.poster,
       prompt: copy.prompt,
-      ...(videoOptionsPatch ? { optionsPatch: videoOptionsPatch } : {}),
+      optionsPatch: { ...videoOptionsPatch, videoModelId: tpl.model.id, videoParams: {} },
       ...(referenceImage ? { referenceImage } : {}),
     };
   });
@@ -788,7 +792,7 @@ function buildCinemaCardsByCategory(
       poster: item.example.poster,
       posterPosition: item.example.posterPosition,
       prompt: item.example.prompt,
-      ...(videoOptionsPatch ? { optionsPatch: videoOptionsPatch } : {}),
+      optionsPatch: { ...videoOptionsPatch, videoModelId: 'hub:seedance-2-5', videoParams: {} },
       ...(referenceImage ? { referenceImage } : {}),
     };
   });
@@ -812,7 +816,8 @@ function buildCinemaCardsByCategory(
     prompt: ex.prompt,
     optionsPatch: {
       audioType: ex.kind === 'Sound effect' ? 'sfx' : 'music',
-      audioModelId: 'auto',
+      audioModelId: ex.modelId ?? 'auto',
+      audioParams: {},
     },
   }));
   const speech: CuratedShowcaseCard[] = sceneExamples.speech.map((ex, idx) => ({

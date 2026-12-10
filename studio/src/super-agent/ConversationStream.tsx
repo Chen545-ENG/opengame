@@ -170,6 +170,7 @@ type GuestSendDraft = {
   example: boolean;
   gameTemplate: GameCard | null;
   modeId?: SuperAgentCreationModeId | null;
+  modeOptions?: ModeComposerOptions;
   returnTo?: string;
   savedAt?: number;
 };
@@ -767,6 +768,11 @@ export function ConversationStream({
   const dismissRemixGlow = useCallback(() => {
     setRemixBorderGlow(prev => (prev ? false : prev));
   }, []);
+  useEffect(() => {
+    if (!remixBorderGlow) return;
+    const timer = window.setTimeout(dismissRemixGlow, 2400);
+    return () => window.clearTimeout(timer);
+  }, [dismissRemixGlow, remixBorderGlow, templateRevision]);
   const handleComposerFocusCapture = useCallback(() => {
     if (Date.now() < ignoreRemixFocusUntilRef.current) return;
     dismissRemixGlow();
@@ -1075,10 +1081,11 @@ export function ConversationStream({
     if (sending || scaffoldingGame || submittingRef.current) return;
     setStarterHandDismissed(true);
     setSelectedStarterId(starter.id);
+    gameExampleDraftRef.current = starterStudio === 'game' ? starter.prompt : null;
     setText(starter.prompt);
     composerRef.current?.setPlainText(starter.prompt);
     composerRef.current?.focus();
-  }, [sending, scaffoldingGame]);
+  }, [sending, scaffoldingGame, starterStudio]);
   const handlePickRandomStarter = useCallback(() => {
     if (sending || scaffoldingGame || submittingRef.current) return;
     const picked = pickNextRandomInspiration(randomInspirations, text, lastRandomPromptRef.current);
@@ -1086,10 +1093,11 @@ export function ConversationStream({
     setStarterHandDismissed(true);
     setSelectedStarterId(null);
     lastRandomPromptRef.current = picked;
+    gameExampleDraftRef.current = starterStudio === 'game' ? picked : null;
     setText(picked);
     composerRef.current?.setPlainText(picked);
     composerRef.current?.focus();
-  }, [randomInspirations, text, sending, scaffoldingGame]);
+  }, [randomInspirations, text, sending, scaffoldingGame, starterStudio]);
   const queuedMessages = chat?.queuedMessages ?? [];
 
   useEffect(() => {
@@ -1140,6 +1148,9 @@ export function ConversationStream({
     const hookId = 'studio_generate';
     const entryId = newTrackingId();
     const studioId = activeMode?.id === 'game' ? 'game' : undefined;
+    const mediaDraft = activeMode?.id === 'image' || activeMode?.id === 'audio'
+      || activeMode?.id === 'motion' || activeMode?.id === 'media'
+      || (activeMode?.id === 'design' && modeOptions.designFormat === 'image');
     sendMotionReport('ui_click', {
       page_name: 'creative_studio',
       area: studioId ? 'game_composer' : 'asset_create',
@@ -1166,6 +1177,7 @@ export function ConversationStream({
       example: Boolean(text.trim()) && text === gameExampleDraftRef.current,
       gameTemplate: activeMode?.id === 'game' ? modeOptions.gameTemplate : null,
       modeId: activeMode?.id ?? null,
+      ...(mediaDraft ? { modeOptions } : {}),
       returnTo: currentReturnToPath(),
       savedAt: Date.now(),
     };
@@ -1176,7 +1188,7 @@ export function ConversationStream({
         if (hasSavedDraft) sessionStorage.setItem(GUEST_SEND_DRAFT_KEY, serializedDraft);
       } catch { /* storage unavailable: sign in without keeping the draft */ }
     };
-    if (hasEntitlementModalListeners()) {
+    if (mediaDraft || hasEntitlementModalListeners()) {
       guestSignInIntentRef.current = entryId;
       const isCurrentDraft = () => mountedRef.current && activeRef.current
         && guestSignInIntentRef.current === entryId && guestDraftIdentityRef.current === guestDraftIdentity;
@@ -1184,6 +1196,7 @@ export function ConversationStream({
         mode: 'guest',
         hookId,
         entryId,
+        ...(mediaDraft ? { preferPopup: true } : {}),
         returnTo: currentReturnToPath(),
         ...(studioId ? { attribution: { studioId } } : {}),
         onBeforeAuthRedirect: () => {
@@ -1378,7 +1391,10 @@ export function ConversationStream({
     }
     if (!seededThisCommitRef.current) setGameExampleDraft(getGameRemixPrompt(picked));
     triggerRemixAttention();
-    requestAnimationFrame(focusModeComposer);
+    requestAnimationFrame(() => {
+      focusModeComposer();
+      if (!dockRef.current) composerShellRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    });
   }, [gameTemplateSeed, chat?.messages.length, focusModeComposer, getGameRemixPrompt, setGameExampleDraft, triggerRemixAttention, updateModeOptions]);
   useEffect(() => { seededThisCommitRef.current = false; });
 
@@ -1398,6 +1414,7 @@ export function ConversationStream({
     } catch { return; }
     // A prompt or template handed to this composer now is newer than the one saved before signing in.
     if (!saved || chat?.messages.length || draftSeed || gameTemplateSeed) return;
+    if (saved.modeOptions) updateModeOptions(saved.modeOptions);
     const picked = saved.gameTemplate && !saved.gameTemplate.multiplayer ? saved.gameTemplate : null;
     if (picked) {
       setActiveModeId('game');
@@ -2510,13 +2527,12 @@ export function ConversationStream({
   const changeLandingOptions = (patch: Partial<ModeComposerOptions>) => {
     const hasRemix = Boolean(modeOptionsRef.current.gameTemplate);
     updateModeOptions(patch);
-    if (!hasGameLanding) return;
     if (patch.gameTemplate !== undefined) {
       firstSendRef.current = null;
       selectedRemix.current = patch.gameTemplate ? gameRemixIntent(patch.gameTemplate) : null;
       setGameExampleDraft(patch.gameTemplate ? getGameRemixPrompt(patch.gameTemplate) : '');
       if (!patch.gameTemplate) dismissRemixGlow();
-    } else if (!hasRemix && patch.gameGenre !== undefined) {
+    } else if (hasGameLanding && !hasRemix && patch.gameGenre !== undefined) {
       setGameExampleDraft(patch.gameGenre ? t(genrePlaceholders[patch.gameGenre]) : '');
     }
   };
@@ -3534,12 +3550,16 @@ export function ConversationStream({
             }}
           />
 
+          {remixBorderGlow && !hasPendingApproval && (
+            <div className="om-sa-remix-cue" role="status">{t('Describe what to change, or send as is.')}</div>
+          )}
           <ComposerPromptEditor
             ref={composerRef}
             ariaLabel={t('Message Super Agent')}
             placeholder={(() => {
               if (hasPendingApproval) return t('Confirm or decline the pending action above to continue…');
               if (editingQueuedId) return t('Edit queued message…');
+              if (modeOptions.gameTemplate || remixBorderGlow) return t('Describe what to change, or send as is.');
               if (isRunning) {
                 return followUpBehavior === 'queue'
                   ? t('Queue a follow-up message…')

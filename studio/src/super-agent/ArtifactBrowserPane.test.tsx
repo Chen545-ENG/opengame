@@ -762,7 +762,7 @@ describe('ArtifactBrowserPane external game iframe reveal', () => {
     expect(container.querySelectorAll('button[aria-label="Remix"], button[aria-label="Share"]')).toHaveLength(2);
     expect(rail.querySelector('button[aria-label="Share"]')).not.toBeNull();
     await act(async () => rail.querySelector<HTMLButtonElement>('button[aria-label="Remix"]')!.click());
-    expect(onUseGameInAgent).toHaveBeenCalledWith(artifact);
+    expect(onUseGameInAgent).toHaveBeenCalledWith(artifact, sample.templatePublicationId, undefined, undefined, sample);
     expect(container.querySelector('button[aria-label="Open external"]')).toBeNull();
 
     expect(container.querySelector('button[aria-label="Browser options"]')).toBeNull();
@@ -1452,10 +1452,12 @@ describe('ArtifactBrowserPane Game Studio mode', () => {
       playUrl: '/api/games/half-built/play/index.html',
       updatedAt: '2026-12-01T10:00:00.000Z',
     };
+    let resolveMetadata!: (response: Response) => void;
+    const metadata = new Promise<Response>(resolve => { resolveMetadata = resolve; });
     vi.mocked(fetch).mockImplementation(async input => {
       const url = String(input);
       if (url.includes('/handoff')) return Response.json({ agentInstruction: 'continue half-built' });
-      if (url.includes('/games/half-built')) return Response.json(halfBuilt);
+      if (url.includes('/games/half-built')) return metadata;
       return Response.json({ games: [halfBuilt] });
     });
     const building: SuperAgentArtifact = {
@@ -1492,6 +1494,7 @@ describe('ArtifactBrowserPane Game Studio mode', () => {
     const playWhileWaiting = container.querySelector<HTMLButtonElement>('.om-sa-build-wait-play')!;
     await act(async () => playWhileWaiting.click());
     expect(onPlayWhileBuilding).toHaveBeenCalledWith(building, 'play');
+    await act(async () => resolveMetadata(Response.json(halfBuilt)));
 
     await rerenderOptions({ ...options, chatRunning: false }, [building]);
     await act(async () => {
