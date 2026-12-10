@@ -43,6 +43,8 @@ import { ChipRail } from '../motion/game/ChipRail';
 import { DesignModuleDeck } from './DesignModuleDeck';
 import { MotionSceneDeck, MOTION_SCENES, type MotionSceneId } from './MotionSceneDeck';
 import { reportCreativeClick } from '../motion/exploreTracking';
+import { trackV2ElementClicked, trackV2ElementViewed } from '../motion/trackingV2';
+import { normalizeStudio, sanitizeSnakeEnum } from '../../../tracking/v2/contract';
 import { clearCommunityTabRequest, consumeCommunityTabRequest, hasUnseenCommunityItems } from '../motion/game/gameCommunityFeedData';
 import { getMotionSignedIn } from '../motion/trackingContext';
 import { useOptionalWorkspaceChrome } from '../motion/WorkspaceChromeContext';
@@ -2391,11 +2393,28 @@ export function ModeResourceShowcase({
     onFocusComposer?.();
   }
 
+  useEffect(() => {
+    if (!active || mode.id === 'game' || mode.id === 'coding') return;
+    trackV2ElementViewed(
+      { page: 'studio', area: 'template_library', element: 'open_template' },
+      { viewKey: `mode_resource_showcase:${mode.id}`, studio: normalizeStudio(mode.id) },
+    );
+  }, [active, mode.id]);
+
   function renderGameNews() {
     return (
       <GameCommunityFeed
         signedIn={cloud ? !cloudGuest : getMotionSignedIn()}
-        onRequireSignIn={() => void startDirectAccountSignIn('community_signin', communityChrome?.openAccountSettings)}
+        onRequireSignIn={() => {
+          trackV2ElementClicked({
+            page: 'studio',
+            area: 'game_community',
+            element: 'sign_in',
+            hook_id: 'onboarding_signin',
+            entry_id: newTrackingId(),
+          }, { studio: 'game' });
+          void startDirectAccountSignIn('community_signin', communityChrome?.openAccountSettings);
+        }}
         games={publishedGameTemplates}
         getGameTitle={game => localizedGameTitle(game, locale)}
         onPlayGame={game => playShowcaseGame(game)}
@@ -2794,6 +2813,13 @@ export function ModeResourceShowcase({
                   if (mode.id === 'game' && activeFilter !== id) {
                     const categoryKey = id.startsWith('genre:') ? id.slice(6) : id;
                     reportGameClick('game_market', 'category_select', null, optionFilter(categoryKey));
+                  } else if (mode.id !== 'game' && activeFilter !== id) {
+                    trackV2ElementClicked({
+                      page: 'studio',
+                      area: 'template_library',
+                      element: 'filter',
+                      option_value: sanitizeSnakeEnum(id) ?? 'other',
+                    }, { studio: normalizeStudio(mode.id) });
                   }
                   setActiveFilter(id);
                   if (mode.id === 'game' && id !== 'all') {

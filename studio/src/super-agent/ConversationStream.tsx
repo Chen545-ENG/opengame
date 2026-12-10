@@ -161,7 +161,8 @@ import { startAccountLogin } from '../motion/accountLogin';
 import { currentReturnToPath, matchesAuthReturnPath } from '../motion/authRecoveryStore';
 import { hasEntitlementModalListeners, openEntitlementModal } from '../motion/entitlementModalBus';
 import { newTrackingId, send as sendMotionReport } from '../motion/reporting';
-import { trackV2ElementClicked } from '../motion/trackingV2';
+import { trackV2ElementClicked, trackV2ElementViewed } from '../motion/trackingV2';
+import { normalizeStudio, sanitizeSnakeEnum, sanitizeV2EntityId } from '../../../tracking/v2/contract';
 
 // A cloud guest's draft, kept across the sign-in page round trip started from the send button (OPEND-6277 / OPEND-6439 / OPEND-6463).
 const GUEST_SEND_DRAFT_KEY = 'om:sa-guest-send-draft';
@@ -1077,8 +1078,22 @@ export function ConversationStream({
     }, 7000);
     return () => window.clearInterval(timer);
   }, [active, showPromptStarters, randomInspirations.length]);
-  const applyStarterPrompt = useCallback((starter: StudioPromptStarter) => {
+  useEffect(() => {
+    if (!active || !showPromptStarters || promptStarters.length === 0) return;
+    trackV2ElementViewed(
+      { page: 'chat', area: 'onboarding', element: 'prompt' },
+      { viewKey: `onboarding_prompt_starters:${starterStudio}`, studio: normalizeStudio(starterStudio) },
+    );
+  }, [active, showPromptStarters, promptStarters.length, starterStudio]);
+  const applyStarterPrompt = useCallback((starter: StudioPromptStarter, position?: number) => {
     if (sending || scaffoldingGame || submittingRef.current) return;
+    trackV2ElementClicked({
+      page: 'chat',
+      area: 'onboarding',
+      element: 'prompt',
+      option_value: sanitizeSnakeEnum(starter.id) ?? 'other',
+      ...(position !== undefined ? { position } : {}),
+    }, { studio: normalizeStudio(starterStudio) });
     setStarterHandDismissed(true);
     setSelectedStarterId(starter.id);
     gameExampleDraftRef.current = starterStudio === 'game' ? starter.prompt : null;
@@ -1431,6 +1446,13 @@ export function ConversationStream({
       setText(saved.text);
       composerRef.current?.setPlainText(saved.text);
     }
+    const restoredWorkId = picked ? sanitizeV2EntityId(picked.id) : undefined;
+    trackV2ElementViewed({
+      page: 'chat',
+      area: 'onboarding',
+      element: 'handoff',
+      ...(restoredWorkId ? { work_id: restoredWorkId } : {}),
+    }, { viewKey: `guest_draft_resumed:${restoredWorkId ?? saved.modeId ?? 'default'}`, studio: picked ? 'game' : 'super_agent' });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- restore only when the originating composer is active
   }, [active]);
 
@@ -3864,7 +3886,7 @@ export function ConversationStream({
                 variant="plain"
                 className="om-sa-prompt-starter-card"
                 data-active={selectedStarterId === starter.id && text.trim() === starter.prompt.trim() ? 'true' : undefined}
-                onClick={() => applyStarterPrompt(starter)}
+                onClick={() => applyStarterPrompt(starter, index + 1)}
               >
                 <img
                   className="om-sa-prompt-starter-thumb"
