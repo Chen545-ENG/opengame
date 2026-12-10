@@ -46,6 +46,8 @@ import { useOptionalWorkspaceChrome } from './WorkspaceChromeContext';
 import { workspacePageHref } from './workspacePageRouting';
 import { AssetsGuestEmptyState } from './EntitlementTouchpointCards';
 import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
+import { useIsKnownCloudGuest } from '../utils/cloudRuntime';
+import { clearGuestStudioAutoSubmit, clearPersistedStudioDraft, readPersistedStudioDrafts } from './authRecoveryStore';
 import { openEntitlementModal, useCloudWebMode } from './entitlementModalBus';
 import '../../../packages/design-system/studio/mcp.css';
 import '../../../packages/design-system/studio/media-detail.css';
@@ -89,14 +91,28 @@ function hasUnseenJobOutput(
 export function AssetsPage({ active, hasProject = false, studio, routeId, routeVersion, onAssetRoute, backLabel, onBackToSource, requestedTab, onOpenBrandKit }: { routeId?: string | null; routeVersion?: string | null; onAssetRoute?: (id: string | null, version: string | null) => void; backLabel?: string; onBackToSource?: () => void; active: boolean; hasProject?: boolean; studio?: StudioCreation; requestedTab?: { kind: LibraryAssetTab; epoch: number } | null; onOpenBrandKit?: (kitId?: string | null) => void }) {
   const { t } = useI18n(), toast = useToast();
   const cloudWeb = useCloudWebMode();
+  const knownCloudGuest = useIsKnownCloudGuest();
   const { account } = useAccountSummary({ eager: active && !studio });
   const chrome = useOptionalWorkspaceChrome();
   const [promptAppliedToken, setPromptAppliedToken] = useState(0);
-  const hostedGuest = cloudWeb && (studio?.guestPreview || account?.state === 'signed-out');
+  const hostedGuest = cloudWeb && (studio?.guestPreview || knownCloudGuest || account?.state === 'signed-out');
   const gameStudioEnabled = useCloudFeatureEnabled('gameStudio');
   const initialHistory = cloudWeb ? undefined : peekCachedAssetHistory();
-  const [kind, setKind] = useState<AssetKind>(studio?.destination.scene.modality ?? 'all'), [revision, setRevision] = useState(0), [creating, setCreating] = useState(Boolean(studio) && !studio?.openCreate), [picking, setPicking] = useState(false), [pickerMulti, setPickerMulti] = useState(false), [pickerRole, setPickerRole] = useState<AssetReferenceRole | undefined>(undefined), [uploading, setUploading] = useState(false), [selected, setSelected] = useState<LibraryAsset>(), [versionId, setVersionId] = useState(''), [jobs, setJobs] = useState<GenerationJob[]>(() => initialHistory?.jobs ?? []), [sessionJobIds, setSessionJobIds] = useState<string[]>([]), [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(() => new Set());
-  const [draft, setDraft] = useState<AssetDraft>(() => studio?.initialDraft ?? { modality: studio?.destination.scene.modality ?? 'image', prompt: '', references: [] });
+  const initialLibraryDraft = !studio && cloudWeb ? readPersistedStudioDrafts<AssetDraft>()['assets/create'] : undefined;
+  const [kind, setKind] = useState<AssetKind>(studio?.destination.scene.modality ?? 'all'), [revision, setRevision] = useState(0), [creating, setCreating] = useState(() => Boolean((studio && !studio.openCreate) || initialLibraryDraft)), [picking, setPicking] = useState(false), [pickerMulti, setPickerMulti] = useState(false), [pickerRole, setPickerRole] = useState<AssetReferenceRole | undefined>(undefined), [uploading, setUploading] = useState(false), [selected, setSelected] = useState<LibraryAsset>(), [versionId, setVersionId] = useState(''), [jobs, setJobs] = useState<GenerationJob[]>(() => initialHistory?.jobs ?? []), [sessionJobIds, setSessionJobIds] = useState<string[]>([]), [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(() => new Set());
+  const [draft, setDraft] = useState<AssetDraft>(() => studio?.initialDraft ?? initialLibraryDraft ?? { modality: studio?.destination.scene.modality ?? 'image', prompt: '', references: [] });
+  const libraryDraftUntouchedRef = useRef(true);
+  libraryDraftUntouchedRef.current = !creating && !draft.prompt.trim() && draft.references.length === 0 && !draft.target && !draft.parameters && !(draft.batchCount && draft.batchCount > 1);
+  const restoredLibraryDraftRef = useRef(Boolean(initialLibraryDraft));
+  useEffect(() => {
+    if (studio || !cloudWeb || restoredLibraryDraftRef.current) return;
+    restoredLibraryDraftRef.current = true;
+    if (!libraryDraftUntouchedRef.current) return;
+    const persisted = readPersistedStudioDrafts<AssetDraft>()['assets/create'];
+    if (!persisted) return;
+    setDraft(persisted);
+    setCreating(true);
+  }, [studio, cloudWeb]);
   const [draftKeyState, setDraftKeyState] = useState(studio?.draftKey);
   const layout = studio && sceneLayout(studio.destination.scene);
   const [studioTab, setStudioTab] = useState<'guide' | 'library'>();
@@ -834,9 +850,13 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
   const selectedJobInGallery = showLibraryPlaceholders && browser.page === 0
     && placeholderJobs.some(job => job.id === taskIds.direct);
   const composer = <AssetComposer studio={studioForm} composerLayout={isImageDockStudio ? 'dock' : 'sidebar'} dockHeader={isImageDockStudio ? studio?.dockSceneSwitcher : undefined} dockCollapsed={canCollapseDock && dockCollapsed} canCollapseDock={canCollapseDock} onDockCollapsedChange={setDockCollapsedState} key={taskEpoch} active={active} draft={draft} setDraft={setDraft} promptAppliedToken={promptAppliedToken} agentReferences={agentReferences} setAgentReferences={setAgentReferences} jobs={jobs} showCurrentJob={!mediaGenerations && !selectedJobInGallery} mode={mode} onMode={next => { if (next !== mode) tracking.reportAssetsClick('asset_create', 'mode_switch', { task_mode: next }); setMode(next); }} taskIds={taskIds} history={history} selectingTask={selectingTask}
-    onNew={() => startDraft(mode === 'agent' ? draft : { modality: draft.modality, prompt: '', references: [] }, mode)} onChatChanged={chatChanged}
+    onNew={() => {
+      if (!studio) { clearGuestStudioAutoSubmit('assets/create'); clearPersistedStudioDraft('assets/create'); }
+      startDraft(mode === 'agent' ? draft : { modality: draft.modality, prompt: '', references: [] }, mode);
+    }} onChatChanged={chatChanged}
     onChatStarted={id => setTaskIds(current => ({ ...current, agent: id }))}
     onCancel={cancelJob} onRetrySave={retrySave} onResume={resumeJob} onView={viewJob} uploadingReferences={uploadingReferences} onUploadReference={studioForm ? () => { if (hostedGuest) openEntitlementModal({ mode: 'guest', hookId: 'studio_generate' }); else referenceUpload.current?.click(); } : undefined} onUploadFiles={studioForm ? (files, source, framesTarget) => { void uploadReferenceFiles(files, source === 'paste' ? 'other' : 'library_drop', undefined, framesTarget); } : undefined} onReference={openReferencePicker} onCreated={job => {
+      if (!studio) clearPersistedStudioDraft('assets/create');
       knownJobs.current = mergeAssetJobs(knownJobs.current, [job]); setJobs(knownJobs.current); setTaskIds(current => ({ ...current, direct: job.id }));
       setSessionJobIds(prev => prev.includes(job.id) ? prev : [...prev, job.id]);
       setDismissedJobIds(prev => { if (!prev.has(job.id)) return prev; const next = new Set(prev); next.delete(job.id); return next; });
@@ -847,7 +867,10 @@ export function AssetsPage({ active, hasProject = false, studio, routeId, routeV
       if (browser.page > 0) browser.setPage(0);
       if (gallery.current) gallery.current.scrollTo({ top: 0, behavior: 'smooth' });
       refresh(); toast.showToast(t(studio ? 'Added to Generations' : 'Generation started. Track it in Tasks.'), 'info');
-    }} onError={onError} onInfo={onInfo} onClose={() => { selectionRequest.current++; setSelectingTask(false); setCreating(false); setPromptAppliedToken(0); }} />;
+    }} onError={onError} onInfo={onInfo} onClose={() => {
+      if (!studio) { clearGuestStudioAutoSubmit('assets/create'); clearPersistedStudioDraft('assets/create'); }
+      selectionRequest.current++; setSelectingTask(false); setCreating(false); setPromptAppliedToken(0);
+    }} />;
   const signedOutLibrary = !studio && account?.state === 'signed-out';
   const localGuestEntry = signedOutLibrary && !cloudWeb && kind === 'all' && !gamesView
     && !browser.query && browser.source === 'all' && !browser.stale && browser.data?.total === 0

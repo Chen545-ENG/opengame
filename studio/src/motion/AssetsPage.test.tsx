@@ -9,6 +9,8 @@ import { AssetUploadError } from './assetUploadError';
 import type { LibraryAsset } from '../../../shared/asset-library';
 import type { GameCard } from '../../../shared/game-contract';
 import { gameApi } from './game/gameCatalog';
+import { setCachedCloudDisklessMode } from '../utils/cloudRuntime';
+import { clearPersistedStudioDraft, readPersistedStudioDrafts, savePersistedStudioDraft } from './authRecoveryStore';
 
 vi.mock('../i18n/I18n', () => ({ useI18n: () => ({ t: (text: string, values?: Record<string, string | number>) => text.replace(/\{(\w+)\}/g, (match, key) => String(values?.[key] ?? match)), formatDate: () => 'Nov 15' }) }));
 vi.mock('./ResizablePane', () => ({ ResizablePane: ({ children }: { children: ReactNode }) => <div>{children}</div> }));
@@ -19,7 +21,7 @@ let lastComposerUploadingReferences: boolean | undefined;
 let lastComposerDockCollapsed: boolean | undefined;
 let lastComposerCanCollapseDock: boolean | undefined;
 let lastComposerOnDockCollapsedChange: ((collapsed: boolean) => void) | undefined;
-vi.mock('./AssetComposer', () => ({ AssetComposer: ({ draft, onReference, onUploadFiles, uploadingReferences, onCreated, showCurrentJob, dockCollapsed, canCollapseDock, onDockCollapsedChange }: { draft: AssetDraft; onReference: () => void; onUploadFiles?: (files: File[], source?: 'drop' | 'paste', target?: { mode: 'frames'; supportsEndFrame: boolean }) => void; uploadingReferences?: boolean; onCreated: (job: import('../../../shared/gateway').GenerationJob) => void; showCurrentJob?: boolean; dockCollapsed?: boolean; canCollapseDock?: boolean; onDockCollapsedChange?: (collapsed: boolean) => void }) => { lastComposerOnCreated = onCreated; lastShowCurrentJob = showCurrentJob; lastComposerOnUploadFiles = onUploadFiles; lastComposerUploadingReferences = uploadingReferences; lastComposerDockCollapsed = dockCollapsed; lastComposerCanCollapseDock = canCollapseDock; lastComposerOnDockCollapsedChange = onDockCollapsedChange; return <><input aria-label="Creation draft" data-reference-count={draft.references.length} data-dock-collapsed={dockCollapsed ? 'true' : 'false'} /><button onClick={onReference}>References</button></>; } }));
+vi.mock('./AssetComposer', () => ({ AssetComposer: ({ draft, onReference, onUploadFiles, uploadingReferences, onCreated, showCurrentJob, dockCollapsed, canCollapseDock, onDockCollapsedChange }: { draft: AssetDraft; onReference: () => void; onUploadFiles?: (files: File[], source?: 'drop' | 'paste', target?: { mode: 'frames'; supportsEndFrame: boolean }) => void; uploadingReferences?: boolean; onCreated: (job: import('../../../shared/gateway').GenerationJob) => void; showCurrentJob?: boolean; dockCollapsed?: boolean; canCollapseDock?: boolean; onDockCollapsedChange?: (collapsed: boolean) => void }) => { lastComposerOnCreated = onCreated; lastShowCurrentJob = showCurrentJob; lastComposerOnUploadFiles = onUploadFiles; lastComposerUploadingReferences = uploadingReferences; lastComposerDockCollapsed = dockCollapsed; lastComposerCanCollapseDock = canCollapseDock; lastComposerOnDockCollapsedChange = onDockCollapsedChange; return <><input aria-label="Creation draft" data-prompt={draft.prompt} data-reference-count={draft.references.length} data-dock-collapsed={dockCollapsed ? 'true' : 'false'} /><button onClick={onReference}>References</button></>; } }));
 vi.mock('./AssetTaskHistory', () => ({ AssetTaskMenu: () => null }));
 vi.mock('./assetClient', () => ({ assetRequest: vi.fn(), uploadLibraryAsset: vi.fn() }));
 let accountState = 'signed-in';
@@ -1943,4 +1945,49 @@ it('uses WebP thumbnails, fetch priority tiers, and /file fallback in the Image 
   expect(container.querySelectorAll<HTMLImageElement>('.om-gen-card .om-gen-open img')[0].getAttribute('src')).toBe(
     '/motion-api/assets/img-1/versions/img-v1/file',
   );
+});
+
+it('reopens AI Create with the persisted cloud library draft after sign-in and clears it once created', async () => {
+  setCachedCloudDisklessMode(true);
+  savePersistedStudioDraft('assets/create', { modality: 'image', prompt: 'Retro pixel sword', references: [] });
+  try {
+    await render();
+    const draftInput = container.querySelector<HTMLInputElement>('[aria-label="Creation draft"]');
+    expect(draftInput).not.toBeNull();
+    expect(draftInput?.dataset.prompt).toBe('Retro pixel sword');
+    await act(async () => {
+      lastComposerOnCreated?.({
+        id: 'job-created-1',
+        modality: 'image',
+        prompt: 'Retro pixel sword',
+        model: 'opendesign:gpt-image-2.6-flare',
+        state: 'queued',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        libraryAssets: [],
+      } as unknown as import('../../../shared/gateway').GenerationJob);
+    });
+    expect(readPersistedStudioDrafts()['assets/create']).toBeUndefined();
+  } finally {
+    clearPersistedStudioDraft('assets/create');
+    setCachedCloudDisklessMode(null);
+  }
+});
+
+it('restores the persisted cloud library draft when cloud mode resolves asynchronously after mount', async () => {
+  setCachedCloudDisklessMode(false);
+  savePersistedStudioDraft('assets/create', { modality: 'image', prompt: 'Async cloud draft', references: [] });
+  try {
+    await render();
+    expect(container.querySelector('[aria-label="Creation draft"]')).toBeNull();
+    await act(async () => {
+      setCachedCloudDisklessMode(true);
+    });
+    const draftInput = container.querySelector<HTMLInputElement>('[aria-label="Creation draft"]');
+    expect(draftInput).not.toBeNull();
+    expect(draftInput?.dataset.prompt).toBe('Async cloud draft');
+  } finally {
+    clearPersistedStudioDraft('assets/create');
+    setCachedCloudDisklessMode(null);
+  }
 });

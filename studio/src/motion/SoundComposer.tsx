@@ -1,3 +1,7 @@
+import { startAccountLogin } from './accountLogin';
+import { trackV2ElementClicked } from './trackingV2';
+import { useIsKnownCloudGuest } from '../utils/cloudRuntime';
+import { isDesktopApp } from '../utils/platformHost';
 import { CloudEmptyModelsNotice, isCloudEmptyCatalog, isUnifiedCloudGateway } from './ProviderSetupNotice';
 import { upgradePlan, useAccountSummary } from './AccountSettings';
 import { hasEntitlementModalListeners, openEntitlementModal, useCloudWebMode } from './entitlementModalBus';
@@ -33,7 +37,6 @@ import { RemixIcon } from '../icons/RemixIcons';
 import type { AssetDraft } from './AssetComposer';
 import { assetRequest } from './assetClient';
 import { findPreferredTemplateModel } from './creationModels';
-import { useIsKnownCloudGuest } from '../utils/cloudRuntime';
 import { supportsScene } from './creativeStudios';
 import type { StudioCreation } from './CreativeWorkspace';
 import { GenerationModelPickers, CreationModelPicker } from './GenerationModelPickers';
@@ -171,8 +174,8 @@ export function SoundComposer({
   }, []);
 
   const cloudWeb = useCloudWebMode();
-  const { account } = useAccountSummary({ eager: cloudWeb });
   const knownCloudGuest = useIsKnownCloudGuest();
+  const { account } = useAccountSummary({ eager: cloudWeb });
   const cloudGuestSubmit = cloudWeb && (knownCloudGuest || studio.guestPreview || account?.state === 'signed-out');
   const unifiedCloudOnly = isUnifiedCloudGateway(gateway?.status.providers);
   const cloudProvider = unifiedCloudOnly ? gateway?.status.providers[0] : undefined;
@@ -230,26 +233,6 @@ export function SoundComposer({
   const promptReady = Boolean(draft.prompt.trim()) || !promptRequired;
   const referencesReady = draft.references.length >= minReferences && (maxReferences === 0 || draft.references.length <= maxReferences);
   const canSubmit = !busy && (cloudGuestSubmit || cloudFreeUpgradeSubmit || Boolean(selected && promptReady && referencesReady));
-  function requestGeneration() {
-    if (cloudGuestSubmit) {
-      savePersistedStudioDraft(soundDraftKey, draft);
-      if (draft.prompt.trim()) armGuestStudioAutoSubmit(soundDraftKey);
-      openEntitlementModal({
-        mode: 'guest',
-        hookId: 'studio_generate',
-        preferPopup: true,
-        returnTo: currentReturnToPath(),
-        attribution: { studioId, modality: 'audio' },
-        onAuthCancel: () => clearGuestStudioAutoSubmit(soundDraftKey),
-      });
-      return;
-    }
-    if (cloudFreeUpgradeSubmit) {
-      openEntitlementModal({ mode: 'upgrade', hookId: 'studio_free_gate' });
-      return;
-    }
-    void submit();
-  }
 
   const cjkLocale = locale === 'zh-CN' || locale === 'ja';
   const tags = tabId === 'sfx' ? SOUND_SFX_TAGS : SOUND_MUSIC_TAGS;
@@ -314,6 +297,112 @@ export function SoundComposer({
     clearGuestStudioAutoSubmit(soundDraftKey);
     void submitRef.current();
   }, [active, cloudGuestSubmit, cloudFreeUpgradeSubmit, canSubmit, soundDraftKey]);
+
+  const signInInFlightRef = useRef(false);
+  const signInUnlockTimerRef = useRef<number | null>(null);
+  const armedSignInRef = useRef<{ draftKey: string; returnTo: string } | null>(null);
+  const cloudGuestSubmitRef = useRef(cloudGuestSubmit);
+  cloudGuestSubmitRef.current = cloudGuestSubmit;
+  const clearSignInUnlockTimer = () => {
+    if (signInUnlockTimerRef.current !== null) {
+      window.clearTimeout(signInUnlockTimerRef.current);
+      signInUnlockTimerRef.current = null;
+    }
+  };
+  useEffect(() => () => {
+    clearSignInUnlockTimer();
+    const armed = armedSignInRef.current;
+    if (armed && cloudGuestSubmitRef.current && currentReturnToPath() !== armed.returnTo) {
+      clearGuestStudioAutoSubmit(armed.draftKey);
+    }
+  }, []);
+  useEffect(() => {
+    const armed = armedSignInRef.current;
+    if (armed && cloudGuestSubmit && (!active || armed.draftKey !== soundDraftKey)) {
+      clearSignInUnlockTimer();
+      clearGuestStudioAutoSubmit(armed.draftKey);
+      armedSignInRef.current = null;
+      signInInFlightRef.current = false;
+      setBusy(false);
+      return;
+    }
+    if (!cloudGuestSubmit || signInInFlightRef.current) return;
+    clearGuestStudioAutoSubmit(soundDraftKey);
+  }, [active, cloudGuestSubmit, soundDraftKey]);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPageHide = () => {
+      clearSignInUnlockTimer();
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      clearSignInUnlockTimer();
+      signInInFlightRef.current = false;
+      if (mounted.current) setBusy(false);
+      if (cloudGuestSubmitRef.current) {
+        const keyToClear = armedSignInRef.current?.draftKey ?? soundDraftKey;
+        clearGuestStudioAutoSubmit(keyToClear);
+        armedSignInRef.current = null;
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [soundDraftKey]);
+
+  const submitOrSignIn = async () => {
+    if (!cloudGuestSubmit) {
+      if (cloudFreeUpgradeSubmit) openEntitlementModal({ mode: 'upgrade', hookId: 'studio_free_gate' });
+      else await submit();
+      return;
+    }
+    if (signInInFlightRef.current || busy) return;
+    savePersistedStudioDraft(soundDraftKey, draft);
+    if (draft.prompt.trim() && !promptTooLong && referencesReady) {
+      armGuestStudioAutoSubmit(soundDraftKey);
+      armedSignInRef.current = { draftKey: soundDraftKey, returnTo: currentReturnToPath() };
+    } else {
+      clearGuestStudioAutoSubmit(soundDraftKey);
+      armedSignInRef.current = null;
+    }
+    const hookId = 'studio_generate';
+    const entryId = tracking.newTrackingId();
+    const modality = 'audio';
+    const workType = 'none';
+    send('ui_click', { page_name: 'creative_studio', area: 'asset_create', element: 'sign_in', hook_id: hookId, entry_id: entryId, studio_id: studioId, modality });
+    trackV2ElementClicked({ page: 'studio', area: 'composer', element: 'sign_in', hook_id: 'onboarding_signin', entry_id: entryId }, { studio: studioId, workType });
+    let keepLocked = false;
+    signInInFlightRef.current = true;
+    setBusy(true);
+    try {
+      await startAccountLogin({ hookId, entryId, studioId, modality, workType });
+      keepLocked = cloudWeb && !isDesktopApp();
+      if (keepLocked && typeof window !== 'undefined') {
+        clearSignInUnlockTimer();
+        // Unlock the CTA if the user aborts a slow navigation (e.g. Esc) while keeping
+        // auto-submit armed for legitimate redirects that simply take >8s.
+        signInUnlockTimerRef.current = window.setTimeout(() => {
+          signInUnlockTimerRef.current = null;
+          signInInFlightRef.current = false;
+          if (mounted.current) setBusy(false);
+        }, 8000);
+      }
+    } catch {
+      clearSignInUnlockTimer();
+      armedSignInRef.current = null;
+      clearGuestStudioAutoSubmit(soundDraftKey);
+      if (mounted.current) onError(t('Could not update account'));
+    } finally {
+      if (!keepLocked) {
+        clearSignInUnlockTimer();
+        signInInFlightRef.current = false;
+        if (mounted.current) setBusy(false);
+      }
+    }
+  };
 
   const lastRandomSoundPromptRef = useRef<string | null>(null);
   const soundRandomInspirations = getStudioRandomInspirations(
@@ -491,7 +580,7 @@ export function SoundComposer({
             onKeyDown={event => {
               if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canSubmit) {
                 event.preventDefault();
-                requestGeneration();
+                void submitOrSignIn();
               }
             }}
           />
@@ -750,7 +839,7 @@ export function SoundComposer({
           className="om-button om-creation-submit-button"
           data-primary
           disabled={!canSubmit}
-          onClick={requestGeneration}
+          onClick={() => void submitOrSignIn()}
         >
           <RemixIcon
             name={busy ? 'loader-4-line' : 'sparkling-fill'}
