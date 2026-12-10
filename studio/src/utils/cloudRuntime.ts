@@ -11,6 +11,17 @@ const listeners = new Set<(cloud: boolean) => void>();
 let runtimeCloudAuthHint: CloudAuthHint | null = null;
 const authHintListeners = new Set<(hint: CloudAuthHint) => void>();
 let cloudSignOutDispatchDepth = 0;
+const initialAccountHydrationEvents = new WeakSet<Event>();
+
+/** Tag a `motion:account-changed` event emitted when a cold signed-in tab first hydrates its identity. */
+export function markInitialAccountHydrationEvent(event: Event): void {
+  initialAccountHydrationEvents.add(event);
+}
+
+/** True when a `motion:account-changed` event only reflects cold initial hydration of an already-authenticated session. */
+export function isInitialAccountHydrationEvent(event: Event): boolean {
+  return initialAccountHydrationEvents.has(event);
+}
 
 function notify(cloud: boolean): void {
   for (const listener of listeners) {
