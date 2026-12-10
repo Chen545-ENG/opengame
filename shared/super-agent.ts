@@ -1297,7 +1297,7 @@ export function resolveStructuredToolEventMeta(
               : ['canvas', 'captions', 'work_round', 'archive'].includes(effectiveAction)
                 ? 'motion'
                 : effectiveAction === 'export'
-                  ? (['request', 'cancel', 'record_review'].includes(sub)
+                  ? (['request', 'cancel', 'record_review', 'save_to_library'].includes(sub)
                     ? 'motion'
                     : ['pdf', 'pptx', 'png', 'html', 'open-design'].includes(format)
                       ? 'design'

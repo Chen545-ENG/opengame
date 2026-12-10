@@ -5,6 +5,7 @@ import { clickMethod, trackStudioClick } from "../../motion/editorTracking";
 import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { RenderQueueInfo } from "./RenderQueueInfo";
 import { RenderPreview } from "./RenderPreview";
+import { RenderArchiveStatus } from "./RenderArchiveStatus";
 import { Button } from "open-design-ui/button";
 import { IconButton } from "open-design-ui/icon-button";
 import { Tooltip } from "../ui/Tooltip";
@@ -411,6 +412,11 @@ export const RenderQueueItem = memo(function RenderQueueItem({
         </div>
         {showDiagnostic && <pre id={diagnosticId} tabIndex={0} aria-label={t('Diagnostic information')} className="mt-1 p-2 rounded-md bg-input text-step-11 text-text-3 whitespace-pre-wrap break-all max-h-40 overflow-auto">{diagnostic}</pre>}
       </div>}
+      {isComplete && !job.browserLocal && <RenderArchiveStatus
+        jobId={job.nativeJobId ?? job.id}
+        archive={job.archive}
+        onError={message => toast.showToast(message, 'error', 'feedback')}
+      />}
       {isComplete && (checkingFile || fileAccess === 'unavailable' || fileAccess === 'unknown') && <div className="mt-2 flex flex-wrap items-center gap-2">
         <p className="text-step-11 text-text-4">{t(checkingFile ? 'Checking file…' : fileAccess === 'unavailable' ? 'Export completed. The original file is currently unavailable; the record is kept.' : 'Export completed. File access could not be confirmed.')}</p>
         <Button size="sm" variant="secondary" disabled={checkingFile} onClick={() => void handleRecheckFile()}>{t(checkingFile ? 'Checking file…' : 'Recheck file')}</Button>

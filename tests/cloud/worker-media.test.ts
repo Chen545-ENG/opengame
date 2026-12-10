@@ -13,6 +13,7 @@ import sharp from 'sharp';
 import { verificationBinaries } from '../../scripts/verify-export.ts';
 import { computeProjectRevision } from '../../shared/project-validation.ts';
 import { PAT_SCOPES } from '../../src/contracts/auth.ts';
+import { CloudError } from '../../src/contracts/errors.ts';
 import {
   DEFAULT_BLOB_GC_GRACE_SECONDS,
   type MediaIngestJobName,
@@ -52,6 +53,7 @@ import {
   blobDerivedPrefix,
   blobThumbnailsPrefix,
   derivedAssetKey,
+  exportKey,
   thumbnailKey,
   uploadLicenseStagingKey,
   uploadStagingKey,
@@ -83,6 +85,7 @@ import {
   computeSpriteTileDimensions,
   computeVideoProxyBitratePlan,
   computeVideoProxyDimensions,
+  handleExportArchiveJob,
   handleExtractAssetReadJob,
   handleExtractWaveformPeaksJob,
   handleFreezeFrameJob,
@@ -3360,6 +3363,175 @@ describe('worker-media: extract_asset_read audio and failures (OPEND-6565)', () 
 function isCloudErrorLike(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code: unknown }).code === 'string';
 }
+
+describe('worker-media: export_archive (OPEND-6767)', () => {
+  const EXPORT_JOB = '66666666-6666-4666-8666-666666666666';
+  const ARCHIVE_JOB = '77777777-7777-4777-8777-777777777777';
+  const PROJECT_VERSION = '88888888-8888-4888-8888-888888888888';
+
+  async function runArchive(options: {
+    archiveRow?: Record<string, unknown>;
+    exportRow?: Record<string, unknown> | null;
+    bytes?: Buffer;
+    streamError?: Error;
+  }) {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'om-test-archive-'));
+    const storage = new InMemoryStorage();
+    const bytes = options.bytes ?? Buffer.from('rendered mp4 bytes');
+    const s3Key = exportKey(WID_A, EXPORT_JOB, 'launch-film.mp4');
+    await storage.putObject(s3Key, bytes, 'video/mp4');
+    if (options.streamError) {
+      const streamError = options.streamError;
+      storage.getObjectStream = async () => ({
+        stream: new Readable({ read() { this.destroy(streamError); } }),
+        contentLength: bytes.byteLength,
+        contentType: 'video/mp4',
+      });
+    }
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const exportRow = options.exportRow === null ? undefined : {
+      projectId: PID_A,
+      versionId: PROJECT_VERSION,
+      state: 'completed',
+      deletedAt: null,
+      resultJson: { s3Key, bytes: bytes.byteLength, sha256, outputName: 'launch-film.mp4' },
+      ...options.exportRow,
+    };
+    const inserts: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const updates: Array<Record<string, unknown>> = [];
+    const library = new FakeLibraryFileStore();
+    const db = createFakeDb({
+      selectQueue: [[options.archiveRow ?? { state: 'queued', resultJson: null }], exportRow ? [exportRow] : []],
+      onInsert: (table, values) => {
+        inserts.push({ table, values: values as Record<string, unknown> });
+        return [values];
+      },
+      onUpdate: (_table, values) => {
+        updates.push(values as Record<string, unknown>);
+        return [{ id: ARCHIVE_JOB }];
+      },
+    });
+    const run = () => handleExportArchiveJob(
+      {
+        db,
+        storage,
+        eventBus: { publish: async () => 1 },
+        logger: SILENT_LOGGER,
+        workerId: 'media-test-archive',
+        tmpBaseDir: tmpRoot,
+        probeMedia: async () => ({
+          modality: 'video',
+          mimeType: 'video/mp4',
+          extension: 'mp4',
+          sizeBytes: bytes.byteLength,
+          width: 1920,
+          height: 1080,
+          durationMs: 5000,
+        }),
+        applyBlobDeltas: async () => {},
+        library,
+      },
+      { jobId: ARCHIVE_JOB, workspaceId: WID_A, exportJobId: EXPORT_JOB },
+    );
+    return { tmpRoot, run, inserts, updates, library, bytes };
+  }
+
+  it('saves the rendered file as a render version recording the source project and frozen project version', async () => {
+    const ctx = await runArchive({});
+    try {
+      const result = await ctx.run();
+      const versionInsert = ctx.inserts.find((entry) => entry.table === assetVersions);
+      assert.ok(versionInsert, 'an asset version row is inserted');
+      assert.equal(versionInsert.values.source, 'render');
+      assert.equal(versionInsert.values.sourceProjectId, PID_A);
+      assert.equal(versionInsert.values.sourceProjectVersionId, PROJECT_VERSION);
+      assert.deepEqual(ctx.library.bytesAt(`${result.assetId}/${result.versionId}/media.mp4`), ctx.bytes);
+      await assert.rejects(() => access(path.join(ctx.tmpRoot, `om-ingest-${ARCHIVE_JOB}`)));
+
+      // A retry of the same archive job saves to the same asset and version IDs.
+      const again = await runArchive({});
+      try {
+        const second = await again.run();
+        assert.equal(second.assetId, result.assetId);
+        assert.equal(second.versionId, result.versionId);
+      } finally {
+        await rm(again.tmpRoot, { recursive: true, force: true });
+      }
+
+      // A later save, after the saved version was deleted, writes a new asset and version rather than replaying the
+      // deleted version's Shelf commit or colliding with an asset that kept other versions.
+      const resave = await runArchive({ archiveRow: { state: 'queued', resultJson: null, inputPayload: { saveGeneration: 1 } } });
+      try {
+        const third = await resave.run();
+        assert.notEqual(third.assetId, result.assetId);
+        assert.notEqual(third.versionId, result.versionId);
+        assert.deepEqual(resave.library.bytesAt(`${third.assetId}/${third.versionId}/media.mp4`), ctx.bytes);
+      } finally {
+        await rm(resave.tmpRoot, { recursive: true, force: true });
+      }
+    } finally {
+      await rm(ctx.tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('returns a completed archive result without reading the export again', async () => {
+    const saved = { assetId: 'asset-1', versionId: 'version-1' };
+    const ctx = await runArchive({ archiveRow: { state: 'completed', resultJson: saved } });
+    try {
+      assert.deepEqual(await ctx.run(), saved);
+      assert.equal(ctx.inserts.length, 0);
+      assert.equal(ctx.updates.length, 0);
+    } finally {
+      await rm(ctx.tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails the archive job, not the export, when the video is over the asset library limit', async () => {
+    const ctx = await runArchive({ exportRow: { resultJson: {
+      s3Key: exportKey(WID_A, EXPORT_JOB, 'launch-film.mp4'),
+      bytes: 600_000_000,
+      outputName: 'launch-film.mp4',
+    } } });
+    try {
+      await assert.rejects(() => ctx.run(), { code: 'ASSET_TOO_LARGE', status: 413 });
+      assert.deepEqual(
+        ctx.updates.map((values) => [values.state, values.errorCode, values.failureStage]),
+        [['failed', 'ASSET_TOO_LARGE', 'export_archive']],
+      );
+      assert.equal(ctx.inserts.length, 0);
+    } finally {
+      await rm(ctx.tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('records ASSET_TOO_LARGE when the streamed size check rejects an export with no recorded size', async () => {
+    const ctx = await runArchive({
+      exportRow: { resultJson: { s3Key: exportKey(WID_A, EXPORT_JOB, 'launch-film.mp4'), outputName: 'launch-film.mp4' } },
+      streamError: new CloudError('INVALID_ARGUMENT', 'Object exceeds maximum size', { status: 413 }),
+    });
+    try {
+      await assert.rejects(() => ctx.run(), { code: 'ASSET_TOO_LARGE', status: 413 });
+      const failed = ctx.updates.at(-1);
+      assert.deepEqual([failed?.state, failed?.errorCode, failed?.failureStage], ['failed', 'ASSET_TOO_LARGE', 'export_archive']);
+      assert.equal(ctx.inserts.length, 0);
+    } finally {
+      await rm(ctx.tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an export that is not completed or was deleted', async () => {
+    for (const exportRow of [{ state: 'running' }, { deletedAt: new Date() }, null]) {
+      const ctx = await runArchive({ exportRow });
+      try {
+        await assert.rejects(() => ctx.run(), { code: 'EXPORT_NOT_FOUND' });
+        assert.equal(ctx.updates.at(-1)?.state, 'failed');
+        assert.equal(ctx.inserts.length, 0);
+      } finally {
+        await rm(ctx.tmpRoot, { recursive: true, force: true });
+      }
+    }
+  });
+});
 
 describe('worker-media: project uploads join the workspace library (OPEND-6773)', () => {
   const clip = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex');

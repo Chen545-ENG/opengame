@@ -1156,7 +1156,7 @@ export class McpToolDispatcher {
       }
 
       case 'openmotion_export_request': {
-        requireToolScopes(auth, ['exports:write']);
+        requireToolScopes(auth, args.action === 'save_to_library' ? ['exports:write', 'assets:write'] : ['exports:write']);
         if (!this.ports.exports) {
           throw new CloudError('SERVICE_UNAVAILABLE', 'Export service is not wired', { status: 503, applied: false });
         }

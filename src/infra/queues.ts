@@ -223,6 +223,11 @@ export function buildAssetReadJobId(workspaceId: string, versionId: string, sele
   return `read__${workspaceId}__${versionId}__${key}`;
 }
 
+/** One `export_archive` job per export: a retry after a failure, or after a lost reply, runs the same save again. */
+export function buildExportArchiveJobId(archiveJobId: string): string {
+  return `exportarchive__${archiveJobId}`;
+}
+
 const DERIVED_DEDUPE_JOB_PREFIXES = ['probe__', 'imgthumb__', 'sprite__', 'waveform__', 'proxy__'] as const;
 
 function isDerivedDedupeJobId(jobId: string | undefined): boolean {
@@ -231,7 +236,7 @@ function isDerivedDedupeJobId(jobId: string | undefined): boolean {
 
 /** Retained states that a re-enqueue clears; a finished asset read keeps its result for the next read. */
 function staleRetainedStates(jobId: string | undefined): string[] {
-  if (isDerivedDedupeJobId(jobId)) return ['completed', 'failed'];
+  if (isDerivedDedupeJobId(jobId) || jobId?.startsWith('exportarchive__')) return ['completed', 'failed'];
   return jobId?.startsWith('read__') ? ['failed'] : [];
 }
 
@@ -239,6 +244,7 @@ function defaultMediaIngestPriority(name: MediaIngestJobName): number {
   switch (name) {
     case 'upload_commit':
     case 'url_fetch':
+    case 'export_archive':
       return 1;
     case 'media_probe':
       return 2;
@@ -343,6 +349,8 @@ export class QueueService {
                     })()
                 : name === 'library_move'
                   ? buildLibraryMoveJobId(validated.workspaceId, (validated as MediaIngestPayloadMap['library_move']).versionId)
+                : name === 'export_archive'
+                  ? buildExportArchiveJobId((validated as MediaIngestPayloadMap['export_archive']).jobId)
                 : name === 'library_copy'
                   ? buildLibraryCopyJobId(validated.workspaceId, (validated as MediaIngestPayloadMap['library_copy']).sourceId)
                 : 'jobId' in validated && typeof validated.jobId === 'string'

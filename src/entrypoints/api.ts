@@ -2865,6 +2865,10 @@ export function createMcpDomainPorts(deps: {
           const review = (args.review ?? {}) as Record<string, unknown>;
           return (await deps.workspace.recordReview(auth, projectId, review)) as unknown as Record<string, unknown>;
         }
+        if (args.action === 'save_to_library') {
+          const job = await deps.exports.archiveExport(auth, String(args.jobId ?? ''), { projectId });
+          return { projectId, job, archive: job.archive ?? null };
+        }
         const started = await deps.exports.startExport(auth, projectId, {
           expectedRevision: typeof args.expectedRevision === 'string' ? args.expectedRevision : undefined,
           expectedVersionId: typeof args.versionId === 'string' ? args.versionId : undefined,

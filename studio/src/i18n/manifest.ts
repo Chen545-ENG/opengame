@@ -82,6 +82,7 @@ export const I18N_EXTENSION_SOURCES: readonly I18nExtensionSource[] = [
   { kind: 'multi-locale-json', path: 'studio/src/i18n/project-ui.json', namespace: 'editor' },
   { kind: 'multi-locale-json', path: 'studio/src/i18n/transcript-ui.json', namespace: 'editor' },
   { kind: 'multi-locale-json', path: 'studio/src/i18n/export-recovery-ui.json', namespace: 'editor' },
+  { kind: 'multi-locale-json', path: 'studio/src/i18n/export-archive-ui.json', namespace: 'editor' },
   { kind: 'multi-locale-json', path: 'studio/src/i18n/import-recovery-ui.json', namespace: 'editor' },
   { kind: 'multi-locale-json', path: 'studio/src/i18n/platform-export-ui.json', namespace: 'editor' },
   { kind: 'multi-locale-json', path: 'studio/src/i18n/canvas-ui.json', namespace: 'editor' },

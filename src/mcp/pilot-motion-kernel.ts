@@ -21,7 +21,7 @@ type Args = Record<string, unknown>;
 const TEXT_TEMPLATE_FILE = /\.(md|markdown|txt|json|html?|css|js|mjs|svg|py|ts|ya?ml)$/i;
 const CONTROL_PARAM_KEYS = ['action', 'subAction', 'command', 'operation'] as const;
 const MOTION_PROJECT_TYPES = new Set(['natural_language', 'template', 'reference_video']);
-const MOTION_EXPORT_SUB_ACTIONS = new Set(['request', 'record_review', 'cancel']);
+const MOTION_EXPORT_SUB_ACTIONS = new Set(['request', 'record_review', 'cancel', 'save_to_library']);
 const MOTION_WORK_ROUND_SUB_ACTIONS = new Set(['begin', 'complete_generation', 'record_display', 'record_review', 'open']);
 
 const CLOUD_GAME_SKILLS = Object.freeze([
@@ -1251,9 +1251,14 @@ export function preparePilotMotionOperation(name: string, input: Args): Prepared
         if (subAction === 'request' && !requestId) {
           throw new ToolInputError('requestId is required to request a Motion export.', 'requestId', 'missing');
         }
+        if (subAction === 'save_to_library' && (typeof rest.jobId !== 'string' || !rest.jobId.trim())) {
+          throw new ToolInputError('params.jobId is required to save a Motion export to the library.', 'params', 'missing');
+        }
         return {
           write: true,
-          scopes: [subAction === 'record_review' ? 'projects:write' : 'exports:write'],
+          scopes: subAction === 'record_review' ? ['projects:write']
+            : subAction === 'save_to_library' ? ['exports:write', 'assets:write']
+              : ['exports:write'],
           async execute(auth, ports) {
             if (!ports.exports) {
               throw new CloudError('SERVICE_UNAVAILABLE', 'Export service is not wired', { status: 503, applied: false });

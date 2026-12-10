@@ -23,6 +23,7 @@ import { verificationBinaries } from '../../scripts/verify-export.ts';
 import { MAX_ASSET_BYTES } from '../../shared/asset-limits.ts';
 import { computeProjectRevision, isTextProjectPath, isUuid, projectPath } from '../../shared/project-validation.ts';
 import { CloudError, isCloudError } from '../contracts/errors.ts';
+import { exportArchiveGeneration } from '../services/export-archive.ts';
 import type { JobProgressEvent, ProjectEvent } from '../contracts/events.ts';
 import {
   libraryCopyName,
@@ -1067,6 +1068,8 @@ async function insertLibraryVersion(
     requestId: string | null;
     requestHash: string | null;
     now: Date;
+    /** A rendered export records its source project and frozen project version (OPEND-6767). */
+    renderSource?: { projectId: string; projectVersionId: string };
   },
 ): Promise<void> {
   if (input.createAsset) {
@@ -1088,7 +1091,13 @@ async function insertLibraryVersion(
       id: input.versionId,
       workspaceId: input.workspaceId,
       assetId: input.assetId,
-      source: 'upload',
+      source: input.renderSource ? 'render' : 'upload',
+      ...(input.renderSource
+        ? {
+            sourceProjectId: input.renderSource.projectId,
+            sourceProjectVersionId: input.renderSource.projectVersionId,
+          }
+        : {}),
       filename: `media.${input.probed.extension}`,
       ...locationColumns(input.location),
       displayName: input.name,
@@ -1132,6 +1141,10 @@ async function promoteFileToLibraryOrProject(
     sourceSha256?: string;
     sourceStagingKey?: string;
     ingestSource?: 'mcp_upload' | 'mcp_url' | 'web_upload';
+    /** A library save of a cloud export: the version is a `render` version of this project version. */
+    renderSource?: { projectId: string; projectVersionId: string };
+    /** Seeds the library asset and version IDs instead of the job ID, for a job that saves more than once. */
+    libraryIdSeed?: string;
   },
 ): Promise<{
   assetId?: string;
@@ -1242,8 +1255,9 @@ async function promoteFileToLibraryOrProject(
   // The asset and version IDs are fixed before the write so a retried job writes the same Shelf file once.
   const toLibrary = params.purpose === 'library_asset';
   let libraryLocation: LibraryFileLocation | undefined;
-  const libraryAssetId = toLibrary ? params.targetAssetId ?? deterministicUuid(`${params.jobId}:asset`) : undefined;
-  const libraryVersionId = toLibrary ? deterministicUuid(`${params.jobId}:version`) : undefined;
+  const libraryIdSeed = params.libraryIdSeed ?? params.jobId;
+  const libraryAssetId = toLibrary ? params.targetAssetId ?? deterministicUuid(`${libraryIdSeed}:asset`) : undefined;
+  const libraryVersionId = toLibrary ? deterministicUuid(`${libraryIdSeed}:version`) : undefined;
   if (toLibrary) {
     if (!probed) {
       throw new CloudError('INVALID_ARGUMENT', 'Library assets must be image, video, or audio media', {
@@ -1655,6 +1669,7 @@ async function promoteFileToLibraryOrProject(
           requestId: params.requestId ?? null,
           requestHash,
           now,
+          ...(params.renderSource ? { renderSource: params.renderSource } : {}),
         });
 
         createdAssetId = assetId ?? libraryAssetId;
@@ -1986,6 +2001,139 @@ export async function handleUploadCommitJob(
           ]
         : []),
     ]);
+    throw error;
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Save a finished cloud export to the asset library (OPEND-6767): read the rendered file from the export's S3 key and
+ * commit it as a `render` version of the frozen project version it was rendered from. The asset and version IDs derive
+ * from the archive job, which derives from the export job, so a retry or a repeated request saves one version.
+ */
+export async function handleExportArchiveJob(
+  deps: MediaIngestDeps,
+  payload: MediaIngestPayloadMap['export_archive'],
+): Promise<Record<string, unknown>> {
+  const workDir = path.join(deps.tmpBaseDir ?? os.tmpdir(), `om-ingest-${payload.jobId}`);
+  try {
+    const [archiveJob] = await deps.db
+      .select({ state: jobs.state, resultJson: jobs.resultJson, inputPayload: jobs.inputPayload })
+      .from(jobs)
+      .where(and(eq(jobs.id, payload.jobId), eq(jobs.workspaceId, payload.workspaceId)))
+      .limit(1);
+    if (!archiveJob) {
+      throw new CloudError('NOT_FOUND', `Export archive job ${payload.jobId} not found`, { status: 404 });
+    }
+    if (archiveJob.state === 'completed' && archiveJob.resultJson) return archiveJob.resultJson;
+    const generation = exportArchiveGeneration(archiveJob.inputPayload);
+
+    const [exportJob] = await deps.db
+      .select({
+        projectId: jobs.projectId,
+        versionId: jobs.versionId,
+        state: jobs.state,
+        resultJson: jobs.resultJson,
+        deletedAt: jobs.deletedAt,
+      })
+      .from(jobs)
+      .where(
+        and(
+          eq(jobs.id, payload.exportJobId),
+          eq(jobs.workspaceId, payload.workspaceId),
+          eq(jobs.kind, 'export_render'),
+        ),
+      )
+      .limit(1);
+    const result = (exportJob?.resultJson ?? {}) as Record<string, unknown>;
+    const s3Key = typeof result.s3Key === 'string' ? result.s3Key : null;
+    if (!exportJob || exportJob.deletedAt || exportJob.state !== 'completed' || !s3Key) {
+      throw new CloudError('EXPORT_NOT_FOUND', 'Only a completed export can be saved to the library', { status: 404 });
+    }
+    if (!exportJob.projectId || !exportJob.versionId) {
+      throw new CloudError('EXPORT_NOT_FOUND', 'The export no longer records its project version', { status: 404 });
+    }
+    if (typeof result.bytes === 'number' && result.bytes > MAX_ASSET_BYTES) {
+      throw new CloudError('ASSET_TOO_LARGE', `The video exceeds the ${MAX_ASSET_BYTES}-byte asset library limit`, {
+        status: 413,
+      });
+    }
+    assertTenantScopedKey(payload.workspaceId, s3Key);
+
+    const now = new Date();
+    await deps.db
+      .update(jobs)
+      .set(
+        asUpdate(jobs, {
+          state: 'running',
+          stage: 'export_archive',
+          progress: 20,
+          workerId: deps.workerId,
+          startedAt: now,
+          updatedAt: now,
+        }),
+      )
+      .where(and(eq(jobs.id, payload.jobId), eq(jobs.workspaceId, payload.workspaceId)));
+
+    await mkdir(workDir, { recursive: true, mode: 0o700 });
+    const filePath = path.join(workDir, 'export.bin');
+    const streamed = await streamS3ObjectToFile(deps.storage, s3Key, filePath, MAX_ASSET_BYTES).catch((error: unknown) => {
+      // The streamed check is the limit that holds when the export records no size or an understated one; record it
+      // under the same code as the pre-check so Studio does not offer a retry for a permanent failure.
+      if (isCloudError(error) && error.status === 413) {
+        throw new CloudError('ASSET_TOO_LARGE', `The video exceeds the ${MAX_ASSET_BYTES}-byte asset library limit`, {
+          status: 413,
+          cause: error,
+        });
+      }
+      throw error;
+    });
+    if (typeof result.sha256 === 'string' && result.sha256 !== streamed.sha256) {
+      throw new CloudError('STORAGE_ERROR', 'The exported file does not match its recorded SHA-256');
+    }
+
+    const outputName = typeof result.outputName === 'string' ? result.outputName : 'export';
+    const name = (path.parse(outputName).name || outputName).slice(0, 200);
+    return await promoteFileToLibraryOrProject(deps, {
+      jobId: payload.jobId,
+      workspaceId: payload.workspaceId,
+      filePath,
+      name,
+      purpose: 'library_asset',
+      sourceSha256: streamed.sha256,
+      renderSource: { projectId: exportJob.projectId, projectVersionId: exportJob.versionId },
+      // A save after the earlier saved version was deleted writes a new asset and version.
+      ...(generation > 0 ? { libraryIdSeed: `${payload.jobId}:${generation}` } : {}),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Saving the export to the library failed';
+    const errorCode = isCloudError(error) ? error.code : 'EXPORT_ARCHIVE_FAILED';
+    const now = new Date();
+    try {
+      await deps.db
+        .update(jobs)
+        .set(
+          asUpdate(jobs, {
+            state: 'failed',
+            stage: 'failed',
+            failureStage: 'export_archive',
+            errorCode,
+            errorMessage: message,
+            terminalAt: now,
+            updatedAt: now,
+          }),
+        )
+        .where(
+          and(
+            eq(jobs.id, payload.jobId),
+            eq(jobs.workspaceId, payload.workspaceId),
+            sql`${jobs.state} <> 'completed'`,
+          ),
+        );
+    } catch {
+      // Keep the original error; the queue retry or a later save request records the failure again.
+    }
     throw error;
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
@@ -3863,6 +4011,8 @@ export async function processMediaIngestJob<K extends MediaIngestJobName>(
       return handleShelfIndexJob(deps, payload as MediaIngestPayloadMap['shelf_index']);
     case 'library_move':
       return handleLibraryMoveJob(deps, payload as MediaIngestPayloadMap['library_move']);
+    case 'export_archive':
+      return handleExportArchiveJob(deps, payload as MediaIngestPayloadMap['export_archive']);
     case 'library_copy':
       return handleLibraryCopyJob(deps, payload as MediaIngestPayloadMap['library_copy']);
     case 'generate_video_sprite':
