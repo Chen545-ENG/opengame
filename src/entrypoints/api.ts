@@ -295,7 +295,14 @@ import { asInsert, asUpdate } from '../db/helpers.ts';
 import { jobs } from '../db/schema/jobs.ts';
 import { projects } from '../db/schema/projects.ts';
 import { cloudDataRoot, getConfig, isCloudBridgeEnabled, type AppConfig } from '../infra/config.ts';
+import type { NodeLensClient } from '@powerformer/lens/node';
 import { createLogger, type Logger } from '../infra/logger.ts';
+import {
+  createCloudNodeLens,
+  lensLogContextProvider,
+  lensRequestContextProvider,
+} from '../infra/node-lens.ts';
+import { registerGameRequestContextBridge } from '../../gateway/cloud/shelf/request-context.ts';
 import { WindowedRateLimiter, resolveTrustedClientIp } from '../infra/request-rate-limit.ts';
 import { cspReportRoutes, STUDIO_CSP_REPORT_PATH } from '../routes/csp-report.ts';
 import { embeddedAuthConfigured } from '../auth/embedded-auth.ts';
@@ -1017,6 +1024,7 @@ export interface CreateApiAppDeps {
   readonly disableWelcomeBootstrap?: boolean;
   readonly requireBearerOnDevMcp?: boolean;
   readonly logger?: Logger;
+  readonly lens?: NodeLensClient;
   readonly trackingEnv?: NodeJS.ProcessEnv;
   readonly trackingOptions?: CloudTrackingOptions;
   readonly runtimeRoot?: string;
@@ -3206,9 +3214,35 @@ export function createApiApp(deps: CreateApiAppDeps): {
   services: ApiAppServices;
   cloudTracking: CloudTrackingHandle;
   cloudTrackingHooks: CloudTrackingBridgeHooks;
+  lens: NodeLensClient;
+  unregisterShelfBridge: () => void;
 } {
   const { config, db, storage, queues, eventBus } = deps;
-  const logger = deps.logger ?? createLogger({ level: config.LOG_LEVEL, bindings: { service: 'api', role: 'api' } });
+  let resolvedLogger: Logger | undefined = deps.logger;
+  const lens =
+    deps.lens ??
+    createCloudNodeLens({
+      role: 'api',
+      config,
+      version: VERSION,
+      getLogger: () => resolvedLogger,
+    });
+  const logger =
+    deps.logger ??
+    createLogger({
+      level: config.LOG_LEVEL,
+      bindings: { service: 'api', role: 'api' },
+      contextProvider: lensLogContextProvider(lens),
+    });
+  resolvedLogger = logger;
+  const unregisterShelfBridge = registerGameRequestContextBridge({
+    // Resolve `globalThis.fetch` dynamically so test mocks installed after `createApiApp()` still intercept Shelf/Fleet calls.
+    fetchImpl: lens.createFetch({
+      fetchImpl: (input, init) => globalThis.fetch(input, init),
+      spanNamePrefix: 'shelf',
+    }),
+    hasActiveContext: () => Boolean(lens.getContext().traceId),
+  });
   const runtimeRoot = deps.runtimeRoot ?? DEFAULT_RUNTIME_ROOT;
   const authStore = deps.authStore ?? createPgAuthStore(db);
   const authCache = deps.authCache ?? new InMemoryAuthCache();
@@ -3219,7 +3253,15 @@ export function createApiApp(deps: CreateApiAppDeps): {
   const gateway =
     deps.gateway ??
     createPlatformModelGateway(config, {
-      opendesign: { cache: authCache },
+      opendesign: {
+        cache: authCache,
+        wrapFetcher: (base, targets) =>
+          lens.createFetch({
+            fetchImpl: base as typeof fetch,
+            targets,
+            spanNamePrefix: 'opendesign-gateway',
+          }),
+      },
     });
 
   const catalogFilmstripAutoBake =
@@ -3286,7 +3328,10 @@ export function createApiApp(deps: CreateApiAppDeps): {
       ? { APP_TRACKING_INTERNAL_EMAIL_DOMAINS: config.APP_TRACKING_INTERNAL_EMAIL_DOMAINS }
       : {}),
   };
-  const cloudTracking = createCloudTracking(VERSION, effectiveTrackingEnv, deps.trackingOptions);
+  const cloudTracking = createCloudTracking(VERSION, effectiveTrackingEnv, {
+    getRequestContext: lensRequestContextProvider(lens),
+    ...deps.trackingOptions,
+  });
   const workUsableMilestones = new WorkUsableMilestoneService(db);
   const turnColdArchive = new TurnColdArchiveService({
     enabled: config.APP_TRACKING_COLD_ARCHIVE_ENABLED,
@@ -3853,7 +3898,14 @@ export function createApiApp(deps: CreateApiAppDeps): {
 
   const amrIdentity =
     deps.amrIdentity ??
-    (config.AUTH_MODE === 'oidc' ? amrIdentityClientFromAppConfig(config, authCache, logger) : undefined);
+    (config.AUTH_MODE === 'oidc'
+      ? amrIdentityClientFromAppConfig(
+          config,
+          authCache,
+          logger,
+          lens.createFetch({ spanNamePrefix: 'amr-identity' }),
+        )
+      : undefined);
 
   const authDeps: AuthMiddlewareDeps = {
     config,
@@ -3871,7 +3923,16 @@ export function createApiApp(deps: CreateApiAppDeps): {
         }
       : {}),
   };
-  const authMiddleware = createAuthMiddleware(authDeps);
+  const rawAuthMiddleware = createAuthMiddleware(authDeps);
+  const authMiddleware = async (c: Context<AuthEnv>, next: () => Promise<void>) =>
+    rawAuthMiddleware(c, async () => {
+      const auth = c.get('auth');
+      if (auth) {
+        lens.identify(auth.userId);
+        lens.setContext({ workspaceId: auth.workspaceId });
+      }
+      await next();
+    });
 
   // Bounded per-process cache of workspaces confirmed welcome-bootstrapped in PG.
   const bootstrappedWorkspaces = new Set<string>();
@@ -3954,14 +4015,26 @@ export function createApiApp(deps: CreateApiAppDeps): {
 
   const app = new Hono<AuthEnv>();
 
+  // Mount Lens correlation + OTLP SERVER span middleware first so every downstream log,
+  // error, BullMQ enqueue, and internal HTTP call shares trace_id / span_id / session_id / request_id.
+  app.use('*', lens.honoMiddleware());
   app.use('/mcp', gameRequestContext);
   app.use('/motion-api/phase1/call', gameRequestContext);
 
   app.onError((error, c) => {
     const auth = c.get('auth') as AuthContext | undefined;
+    if (auth) {
+      lens.identify(auth.userId);
+      lens.setContext({ workspaceId: auth.workspaceId });
+    }
     if (isCloudError(error)) {
       return c.json(error.toJSON(), error.status as ContentfulStatusCode);
     }
+    lens.captureError(error, {
+      feature: 'api',
+      area: c.req.path,
+      tags: { method: c.req.method },
+    });
     logger.error('Unhandled API error', {
       error,
       method: c.req.method,
@@ -3972,6 +4045,14 @@ export function createApiApp(deps: CreateApiAppDeps): {
     return c.json({ code: 'INTERNAL_ERROR', error: 'Internal server error' }, 500);
   });
 
+  const resolveResponseStatus = (c: Context<AuthEnv>): number => {
+    const outgoing = (c.env as Partial<HttpBindings> | undefined)?.outgoing;
+    if (c.res === RESPONSE_ALREADY_SENT && outgoing && typeof outgoing.statusCode === 'number' && outgoing.statusCode > 0) {
+      return outgoing.statusCode;
+    }
+    return c.res?.status ?? 500;
+  };
+
   app.use('*', async (c, next) => {
     const endInFlight = beginHttpInFlight();
     const startNs = process.hrtime.bigint();
@@ -3979,7 +4060,7 @@ export function createApiApp(deps: CreateApiAppDeps): {
       await next();
     } finally {
       endInFlight();
-      const status = c.res?.status ?? 500;
+      const status = resolveResponseStatus(c);
       recordHttpRequest({
         method: c.req.method,
         route: normalizeHttpRouteLabel(routePath(c), c.req.path, status),
@@ -4007,10 +4088,14 @@ export function createApiApp(deps: CreateApiAppDeps): {
     const startedAt = Date.now();
     await next();
     const auth = c.get('auth') as AuthContext | undefined;
+    if (auth) {
+      lens.identify(auth.userId);
+      lens.setContext({ workspaceId: auth.workspaceId });
+    }
     logger.info('HTTP request completed', {
       method: c.req.method,
       path: routePath(c),
-      status: c.res.status,
+      status: resolveResponseStatus(c),
       durationMs: Date.now() - startedAt,
       ...(auth
         ? {
@@ -5348,7 +5433,10 @@ export function createApiApp(deps: CreateApiAppDeps): {
   //     with one data directory per workspace and user. Without a data disk they return 503.
   // -------------------------------------------------------------------------
 
-  const bridgeAmrPilotAuth = amrPilotAuthFromConfig(config);
+  const bridgeAmrPilotAuth = amrPilotAuthFromConfig(
+    config,
+    lens.createFetch({ spanNamePrefix: 'amr-pilot-auth' }),
+  );
   const publicOriginForBridge = (() => {
     try {
       return new URL(config.APP_PUBLIC_ORIGIN).origin;
@@ -5362,13 +5450,14 @@ export function createApiApp(deps: CreateApiAppDeps): {
     if (!cloudBridgeEnabled || !bindings?.incoming || !bindings.outgoing) {
       return c.json({ code: 'CLOUD_BRIDGE_UNAVAILABLE', error: 'Games and conversations are not available on this server.' }, 503);
     }
+    const { incoming, outgoing } = bindings;
     const auth = getAuthContext(c);
     const bridge = await loadCloudBridge(config, authStore, authCache);
     if (((auth.authMethod === 'pat' && config.PAT_AUTH_ENABLED) || auth.authMethod === 'dev_bypass') && publicOriginForBridge) {
       // Verified non-cookie bearer requests are immune to browser CSRF; normalize Origin and strip Sec-Fetch-Site
       // so headless API callers (including CLI/test tools sending custom headers) satisfy server.ts's cookie write guard.
-      bindings.incoming.headers.origin = publicOriginForBridge;
-      delete bindings.incoming.headers['sec-fetch-site'];
+      incoming.headers.origin = publicOriginForBridge;
+      delete incoming.headers['sec-fetch-site'];
     }
     const sessionKey = auth.authMethod === 'session_cookie' ? c.get('sessionTokenHash') : undefined;
     const canUsePatPilot =
@@ -5385,21 +5474,45 @@ export function createApiApp(deps: CreateApiAppDeps): {
           ? amrPilotPatSession(auth.tokenId!, authCache, authStore, bridgeAmrPilotAuth, { patAuthEnabled: config.PAT_AUTH_ENABLED })
           : undefined
       : undefined;
-    await bridge.handleRequest(
-      bindings.incoming,
-      bindings.outgoing,
-      { workspaceId: auth.workspaceId, userId: auth.userId },
-      session,
-      {
-        accountId: auth.appUserId ?? auth.userId,
-        externalWorkspaceId: auth.externalWorkspaceId ?? null,
-        workspaceType: auth.workspaceType ?? 'personal',
-        email: auth.email ?? null,
-        traceId: c.req.header(V2_HEADER_NAMES.traceId) ?? c.req.header('x-request-id') ?? null,
-      },
-      // An OAuth agent token reads the workspace's Motion projects of its own person only (OPEND-6781).
-      { oauthRestricted: auth.authMethod === 'oauth_bearer' },
-    );
+    // Forward Lens correlation response headers directly onto Node's ServerResponse because
+    // `RESPONSE_ALREADY_SENT` bypasses Hono's response header emission.
+    if (!outgoing.headersSent) {
+      const propHeaders = lens.getPropagationHeaders();
+      for (const headerName of ['traceparent', 'x-request-id'] as const) {
+        const value = propHeaders[headerName];
+        if (value && !outgoing.getHeader(headerName)) {
+          outgoing.setHeader(headerName, value);
+        }
+      }
+    }
+    await lens.startSpan('cloud-bridge.handle', async (span) => {
+      await bridge.handleRequest(
+        incoming,
+        outgoing,
+        { workspaceId: auth.workspaceId, userId: auth.userId },
+        session,
+        {
+          accountId: auth.appUserId ?? auth.userId,
+          externalWorkspaceId: auth.externalWorkspaceId ?? null,
+          workspaceType: auth.workspaceType ?? 'personal',
+          email: auth.email ?? null,
+          traceId:
+            c.req.header(V2_HEADER_NAMES.traceId) ??
+            c.req.header('x-request-id') ??
+            lens.getContext().traceId ??
+            null,
+        },
+        // An OAuth agent token reads the workspace's Motion projects of its own person only (OPEND-6781).
+        { oauthRestricted: auth.authMethod === 'oauth_bearer' },
+      );
+      const statusCode = outgoing.statusCode;
+      if (typeof statusCode === 'number' && statusCode > 0) {
+        span.setAttribute('http.response.status_code', statusCode);
+        if (statusCode >= 500) {
+          span.setStatus(2, `HTTP ${statusCode}`);
+        }
+      }
+    });
     return RESPONSE_ALREADY_SENT;
   };
   const guardedCloudBridge = async (c: Context<AuthEnv>) => {
@@ -6002,7 +6115,14 @@ export function createApiApp(deps: CreateApiAppDeps): {
     });
   });
 
-  return { app, services, cloudTracking, cloudTrackingHooks: activeCloudBridgeTrackingHooks };
+  return {
+    app,
+    services,
+    cloudTracking,
+    cloudTrackingHooks: activeCloudBridgeTrackingHooks,
+    lens,
+    unregisterShelfBridge,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -6012,6 +6132,7 @@ export function createApiApp(deps: CreateApiAppDeps): {
 export interface StartApiServerOptions {
   readonly config?: AppConfig;
   readonly logger?: Logger;
+  readonly lens?: NodeLensClient;
   readonly installSignals?: boolean;
   readonly httpDrainTimeoutMs?: number;
   readonly onShutdownComplete?: (clean: boolean) => void;
@@ -6019,9 +6140,23 @@ export interface StartApiServerOptions {
 
 export async function startApiServer(options: StartApiServerOptions = {}): Promise<ApiServerHandle> {
   const config = options.config ?? getConfig();
+  let resolvedLogger: Logger | undefined = options.logger;
+  const lens =
+    options.lens ??
+    createCloudNodeLens({
+      role: 'api',
+      config,
+      version: VERSION,
+      getLogger: () => resolvedLogger,
+    });
   const logger =
     options.logger ??
-    createLogger({ level: config.LOG_LEVEL, bindings: { service: 'api', role: config.WORKER_ROLE } });
+    createLogger({
+      level: config.LOG_LEVEL,
+      bindings: { service: 'api', role: config.WORKER_ROLE },
+      contextProvider: lensLogContextProvider(lens),
+    });
+  resolvedLogger = logger;
 
   const shutdown = new ShutdownCoordinator({ logger, timeoutMs: 30_000 });
 
@@ -6067,7 +6202,9 @@ export async function startApiServer(options: StartApiServerOptions = {}): Promi
   const eventBus = new RedisEventBus(config.REDIS_URL);
   shutdown.register('redis-event-bus', () => eventBus.close());
 
-  const queues = new QueueService(config.REDIS_URL);
+  const queues = new QueueService(config.REDIS_URL, {
+    getTraceCarrier: () => lens.exportContext(),
+  });
   shutdown.register('bullmq-queues', () => queues.close());
 
   const hotTextCache = new HotTextCache(redisCache, config.REDIS_CACHE_TTL_SEC);
@@ -6087,7 +6224,7 @@ export async function startApiServer(options: StartApiServerOptions = {}): Promi
     logger.info('Cloud bridge enabled', { dataDir: cloudDataRoot(config) });
   }
 
-  const { app, services, cloudTracking } = createApiApp({
+  const { app, services, cloudTracking, unregisterShelfBridge } = createApiApp({
     config,
     db: dbHandle.db,
     storage,
@@ -6101,10 +6238,15 @@ export async function startApiServer(options: StartApiServerOptions = {}): Promi
     mcpSessionStore,
     publishApprovalStore: new RedisPublishApprovalStore(redisCmd),
     logger,
+    lens,
     checkDbHealth: () => dbHandle.checkHealth(),
     checkRedisHealth: async () =>
       observeDependencyOp('redis', 'ping', async () => (await redisCmd.ping()) === 'PONG'),
     isShuttingDown: () => shutdown.isShuttingDown(),
+  });
+  shutdown.register('node-lens', async () => {
+    unregisterShelfBridge();
+    await lens.shutdown(3000);
   });
   shutdown.register('cloud-tracking', () => cloudTracking.shutdown({ timeoutMs: 3000 }));
 
