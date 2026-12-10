@@ -46,7 +46,8 @@ import {
 } from './shared/design-system-audit.ts';
 import { DesignDeployService, designDeployFor } from './gateway/design-deploy.ts';
 import { getCloudTrackingBridge } from './gateway/cloud-tracking-context.ts';
-import type { V2WorkType } from './tracking/v2/enums.ts';
+import { designScenarioToV2WorkType } from './shared/cloud-tracking-bridge.ts';
+export { designScenarioToV2WorkType };
 import { requireLocalPublishApproval, requireLocalPublishIdentity } from './gateway/publish-approval.ts';
 import { buildMediaSettingsHandoff } from './gateway/media-use.ts';
 import { uuidForRequest } from './gateway/request-uuid.ts';
@@ -100,11 +101,46 @@ const TEXT_EXTS = new Set(['html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx'
 const BINARY_IMPORT_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'ico', 'bmp', 'svg', 'woff', 'woff2', 'ttf', 'otf', 'mp3', 'wav', 'ogg', 'mp4', 'webm']);
 const IMPORT_EXTS = new Set([...TEXT_EXTS, 'png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'ico', 'bmp', 'woff', 'woff2', 'ttf', 'otf', 'pdf', 'mp3', 'wav', 'ogg', 'mp4', 'webm', 'wasm', 'map', 'webmanifest']);
 
-export function designScenarioToV2WorkType(scenario: string | null | undefined): V2WorkType {
-  if (scenario === 'deck') return 'ppt';
-  if (scenario === 'web-clone') return 'website';
-  if (scenario === 'prototype' || scenario === 'mobile-app' || scenario === 'live-artifact') return 'prototype';
-  return 'design';
+/**
+ * Checks Gate 1 for Design Studio `work_usable_reached`: the project must have a non-empty entry file
+ * actually persisted in its current file snapshot (not just chat text or an empty stub).
+ */
+export function hasPersistedDesignEntry(project: {
+  readonly entry?: string | null;
+  readonly files?: ReadonlyArray<{ readonly path: string; readonly size?: number }>;
+}): boolean {
+  const entry = typeof project.entry === 'string' ? project.entry.trim() : '';
+  if (!entry || !Array.isArray(project.files) || project.files.length === 0) return false;
+  const matched = project.files.find(file => file.path === entry);
+  if (!matched) return false;
+  return typeof matched.size === 'number' ? matched.size > 0 : true;
+}
+
+/**
+ * Shared Gate 1 authored-content check for Design Studio `work_usable_reached`:
+ * rejects untouched `source === 'blank'` starter stubs (still on initial `v1` with unchanged files)
+ * across both `DesignProjects.verify()` and Pilot delivery.
+ */
+export function isAuthoredDesignProject(input: {
+  readonly source?: string | null;
+  readonly versionCount?: number;
+  readonly versionLabel?: string | null;
+  readonly hasNewVersion?: boolean;
+  readonly currentRevision?: string | null;
+  readonly initialVersionRevision?: string | null;
+}): boolean {
+  if (input.hasNewVersion) return true;
+  if (input.source && input.source !== 'blank') return true;
+  if (typeof input.versionCount === 'number' && input.versionCount > 1) return true;
+  if (input.versionLabel && input.versionLabel !== 'v1') return true;
+  if (
+    input.currentRevision &&
+    input.initialVersionRevision &&
+    input.currentRevision !== input.initialVersionRevision
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export type DesignAssetResolver = (ref: { assetId: string; versionId: string }) => Promise<{
@@ -1885,22 +1921,6 @@ export class DesignProjects {
       await this.records.save(stored);
       const version = await this.appendVersion(stored, snapshot, { source: 'agent', summary: 'Agent edit', entry: stored.entry });
       const project = await this.hydrate(stored, origin, snapshot);
-      const bridge = getCloudTrackingBridge(this.root);
-      if (bridge) {
-        const chatId = tracking?.chatId ?? bridge.actor.chatId;
-        const turnId = tracking?.turnId ?? bridge.actor.turnId;
-        void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
-          workId: stored.id,
-          workType: designScenarioToV2WorkType(stored.scenario),
-          studio: 'design',
-          dedupKey: `design:${version.id}`.slice(0, 200),
-          verification: 'preview_verified',
-          hasManualEdit: false,
-          ...(chatId ? { chatId } : {}),
-          ...(turnId ? { turnId } : {}),
-          workCreatedAt: Number.isFinite(stored.createdAt) ? new Date(stored.createdAt) : null,
-        })).catch(() => {});
-      }
       return { project, version };
     });
   }
@@ -1978,7 +1998,7 @@ export class DesignProjects {
           workId: stored.id,
           workType: designScenarioToV2WorkType(stored.scenario),
           studio: 'design',
-          createMode: template ? 'template' : 'brief',
+          createMode: template ? 'template' : bridge.actor.caller === 'own_agent' ? 'brief' : 'blank',
           ...(template ? { templateId: template.id } : {}),
           ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
           caller: bridge.actor.caller ?? 'user',
@@ -3910,6 +3930,41 @@ export class DesignProjects {
         ok,
         contactSheetPath,
       }).catch(() => {});
+    }
+    const entryBytes = files.get(entry);
+    if (ok && entryBytes && entryBytes.length > 0) {
+      const versionLog = await this.records.versions(stored.id).catch(() => ({
+        currentVersionId: null,
+        versions: [] as DesignVersion[],
+      }));
+      const initialVersion = versionLog.versions[0];
+      const currentVersion =
+        versionLog.versions.find(v => v.id === versionLog.currentVersionId) ??
+        versionLog.versions.at(-1) ??
+        null;
+      const authored = isAuthoredDesignProject({
+        source: stored.source,
+        versionCount: versionLog.versions.length,
+        versionLabel: currentVersion?.label ?? null,
+        currentRevision: revision,
+        initialVersionRevision: initialVersion ? versionRevision(initialVersion) : null,
+      });
+      if (authored) {
+        const bridge = getCloudTrackingBridge(this.root);
+        if (bridge) {
+          void Promise.resolve(bridge.hooks.onWorkUsableReached(bridge.actor, {
+            workId: stored.id,
+            workType: designScenarioToV2WorkType(stored.scenario),
+            studio: 'design',
+            dedupKey: `design:${revision}`.slice(0, 200),
+            verification: 'preview_verified',
+            hasManualEdit: false,
+            ...(bridge.actor.chatId ? { chatId: bridge.actor.chatId } : {}),
+            ...(bridge.actor.turnId ? { turnId: bridge.actor.turnId } : {}),
+            workCreatedAt: Number.isFinite(stored.createdAt) ? new Date(stored.createdAt) : null,
+          })).catch(() => {});
+        }
+      }
     }
     return {
       ok,
