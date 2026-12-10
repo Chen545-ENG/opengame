@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import type { SettledEvent, StreamUpdate } from '@powerformer-internal/pilot-sdk';
+import type { PilotSendInputOptions } from '../gateway/cloud/pilot/client.ts';
 import type { PilotAccess } from '../gateway/cloud/pilot/authorization.ts';
 import { CloudTurnError } from '../gateway/cloud/pilot/models.ts';
 import { chatProjectStoreFor } from '../gateway/chat-project-bindings.ts';
@@ -71,6 +72,7 @@ type Held = {
 class FakePilot {
   readonly inputs = new Map<string, Held>();
   readonly sent: string[] = [];
+  readonly mediaPolicies: Array<PilotSendInputOptions['mediaPolicy']> = [];
   readonly texts: string[] = [];
   sessionConfig?: unknown;
   readonly streamsFrom: (string | null)[] = [];
@@ -138,12 +140,13 @@ class FakePilot {
     return { requestId, execute: async () => { this.ask(); return { sessionId: 's-1' }; } };
   }
 
-  sendInput(_sessionId: string, text: string, requestId = 'input') {
+  sendInput(_sessionId: string, text: string, requestId = 'input', options?: PilotSendInputOptions) {
     return {
       requestId,
       execute: async () => {
         this.ask();
         this.sent.push(requestId);
+        this.mediaPolicies.push(options?.mediaPolicy);
         this.texts.push(text);
         if (!this.inputs.has(requestId)) this.inputs.set(requestId, { state: this.initialInputState, reason: null, finalCursor: null });
         return { commandId: `cmd-${requestId}` };
@@ -280,6 +283,198 @@ test('pilot turn: a stuck queued input fails with recovery guidance, not a fabri
   assert.deepEqual(pilot.sent, [sendId]);
 });
 
+for (const mode of ['auto', 'ask'] as const) {
+  test(`pilot retry: ${mode} to forbid cancels the prior input before using a new ID`, async () => {
+    const original = { requestId: sendId, sessionId: 's-1', startedAt: 1, mediaPolicy: { version: 1 as const, mode } };
+    const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: original } }));
+    pilot.inputs.set(sendId, { state: 'queued', reason: null, finalCursor: null });
+    const rebound: string[] = [];
+    deps.replaceInputRequestId = async (previous, next) => {
+      assert.equal(previous, sendId);
+      assert.equal(pilot.inputs.get(previous)?.state, 'cancelled');
+      rebound.push(next);
+      return true;
+    };
+    const pending = runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'forbid' } }, deps);
+    await until(() => pilot.sent.length === 1, 'replacement input sent');
+    const next = pilot.sent[0];
+    assert.notEqual(next, sendId);
+    assert.deepEqual(rebound, [next]);
+    assert.equal(pilot.cancels, 1);
+    assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'forbid' }]);
+    assert.equal(chat.remote?.activeInput?.requestId, next);
+    assert.equal(chat.remote?.activeInput?.originalRequestId, sendId);
+    assert.deepEqual(chat.remote?.activeInput?.mediaPolicy, { version: 1, mode: 'forbid' });
+    pilot.emit(reply('1', 'Done.'));
+    pilot.finish(next, 'completed');
+    assert.deepEqual(await pending, { state: 'idle' });
+  });
+}
+
+test('pilot retry: tightening cannot replay when cancellation of the prior input is unconfirmed', async () => {
+  const original = { requestId: sendId, sessionId: 's-1', startedAt: 1, mediaPolicy: { version: 1 as const, mode: 'auto' as const } };
+  const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: original } }));
+  pilot.inputs.set(sendId, { state: 'processing', reason: null, finalCursor: null });
+  pilot.obeysCancel = false;
+  assert.deepEqual(await runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'forbid' } }, deps), {
+    state: 'failed', error: PILOT_MESSAGES.mediaPolicyChanged,
+  });
+  assert.equal(pilot.cancels, 1);
+  assert.deepEqual(pilot.sent, []);
+  assert.equal(chat.remote?.activeInput?.stopRequested, true);
+  assert.deepEqual(chat.remote?.activeInput?.mediaPolicy, { version: 1, mode: 'auto' });
+});
+
+for (const outcome of ['running', 'unreachable'] as const) {
+  test(`pilot retry: user Stop wins when a tightening cannot settle the old ${outcome} input`, async t => {
+    const original = { requestId: sendId, sessionId: 's-1', startedAt: 1, mediaPolicy: { version: 1 as const, mode: 'auto' as const } };
+    const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: original } }));
+    pilot.inputs.set(sendId, { state: 'processing', reason: null, finalCursor: null });
+    pilot.obeysCancel = false;
+    let userStopping = false;
+    deps.isStopRequested = () => userStopping;
+    const cancel = pilot.cancel.bind(pilot);
+    t.mock.method(pilot, 'cancel', (...args: Parameters<typeof pilot.cancel>) => {
+      const command = cancel(...args);
+      return { ...command, execute: async () => {
+        userStopping = true;
+        if (outcome === 'unreachable') pilot.reachable = false;
+        return command.execute();
+      } };
+    });
+    assert.deepEqual(await runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'forbid' } }, deps), { state: 'cancelled' });
+    assert.deepEqual(pilot.sent, []);
+    assert.equal(chat.remote?.activeInput?.stopRequested, true);
+    assert.deepEqual(chat.remote?.activeInput?.mediaPolicy, { version: 1, mode: 'auto' });
+  });
+}
+
+test('pilot retry: the restricted replacement skips events left by the cancelled input (OPEND-6671)', async () => {
+  const original = { requestId: sendId, sessionId: 's-1', startedAt: 1, mediaPolicy: { version: 1 as const, mode: 'auto' as const } };
+  const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: original, cursor: { sessionId: 's-1', value: '1' } } }));
+  pilot.events_ = [reply('1', 'Already shown.'), reply('2', 'Old input, not yet shown.')];
+  pilot.inputs.set(sendId, { state: 'processing', reason: null, finalCursor: null });
+  const pending = runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'forbid' } }, deps);
+  await until(() => pilot.streamsFrom.length === 1, 'replacement starts following events');
+  assert.deepEqual(pilot.streamsFrom, ['2']);
+  assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'forbid' }]);
+  const next = pilot.sent[0];
+  assert.notEqual(next, sendId);
+  pilot.emit(reply('3', 'New answer.'));
+  pilot.finish(next, 'completed');
+  assert.deepEqual(await pending, { state: 'idle' });
+  assert.deepEqual(chat.messages.map(message => message.text), ['New answer.']);
+});
+
+test('pilot retry: no restricted replacement is sent if its policy record cannot be saved (OPEND-6664)', async () => {
+  const original = { requestId: sendId, sessionId: 's-1', startedAt: 1, mediaPolicy: { version: 1 as const, mode: 'auto' as const } };
+  const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: original } }));
+  pilot.inputs.set(sendId, { state: 'processing', reason: null, finalCursor: null });
+  const saveFailed = new Error('Could not save the replacement input.');
+  let writes = 0;
+  deps.record = async () => {
+    writes += 1;
+    assert.notEqual(chat.remote?.activeInput?.requestId, sendId);
+    assert.deepEqual(chat.remote?.activeInput?.mediaPolicy, { version: 1, mode: 'forbid' });
+    throw saveFailed;
+  };
+  await assert.rejects(runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'forbid' } }, deps), saveFailed);
+  assert.equal(writes, 1);
+  assert.equal(pilot.inputs.get(sendId)?.state, 'cancelled');
+  assert.deepEqual(pilot.sent, [], 'the unrecorded replacement does not reach Pilot');
+});
+
+test('pilot retry: Stop during an uncertain send prevents a policy-tightened replay', async t => {
+  const { chat, pilot, deps } = turnSetup();
+  let mode: 'auto' | 'forbid' = 'auto';
+  deps.resolveMediaPolicy = async () => ({ version: 1, mode });
+  deps.replaceInputRequestId = async () => {
+    assert.fail('Stop must not rebind the input ID');
+  };
+  const send = pilot.sendInput.bind(pilot);
+  t.mock.method(pilot, 'sendInput', (...args: Parameters<typeof pilot.sendInput>) => {
+    const command = send(...args);
+    return { ...command, execute: async () => {
+      await command.execute();
+      mode = 'forbid';
+      chat.remote!.activeInput!.stopRequested = true;
+      pilot.reachable = false;
+      throw sdkError('result_uncertain');
+    } };
+  });
+  assert.deepEqual(await runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'auto' } }, deps), { state: 'cancelled' });
+  assert.deepEqual(pilot.sent, [sendId]);
+  assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'auto' }]);
+  assert.equal(chat.remote?.activeInput?.requestId, sendId);
+  assert.equal(chat.remote?.activeInput?.stopRequested, true);
+  assert.deepEqual(chat.remote?.activeInput?.mediaPolicy, { version: 1, mode: 'auto' });
+});
+
+test('pilot retry: a completed uncertain input wins over Stop and policy tightening even after a transient lookup failure', async t => {
+  const { chat, pilot, deps } = turnSetup();
+  let mode: 'auto' | 'forbid' = 'auto';
+  deps.resolveMediaPolicy = async () => ({ version: 1, mode });
+  const send = pilot.sendInput.bind(pilot);
+  t.mock.method(pilot, 'sendInput', (...args: Parameters<typeof pilot.sendInput>) => {
+    const command = send(...args);
+    return { ...command, execute: async () => {
+      await command.execute();
+      pilot.emit(reply('1', 'Completed before Stop.'));
+      pilot.finish(sendId, 'completed');
+      mode = 'forbid';
+      chat.remote!.activeInput!.stopRequested = true;
+      throw sdkError('result_uncertain');
+    } };
+  });
+  const getInput = pilot.getInput.bind(pilot);
+  let lookups = 0;
+  t.mock.method(pilot, 'getInput', async (...args: Parameters<typeof pilot.getInput>) => {
+    if (++lookups === 1) throw sdkError('network');
+    return getInput(...args);
+  });
+  assert.deepEqual(await runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'auto' } }, deps), { state: 'idle' });
+  assert.deepEqual(pilot.sent, [sendId]);
+  assert.equal(lookups, 2, 'the uncertain send is settled using a fresh lookup');
+  assert.equal(chat.remote?.activeInput, undefined);
+  assert.deepEqual(chat.messages.map(message => message.text), ['Completed before Stop.']);
+});
+
+test('pilot retry: previously completed or stopped inputs are not automatically replayed', async () => {
+  for (const stopRequested of [false, true]) {
+    const original = {
+      requestId: sendId, sessionId: 's-1', startedAt: 1, acceptedAt: 2,
+      mediaPolicy: { version: 1 as const, mode: 'auto' as const }, stopRequested,
+    };
+    const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: original } }));
+    pilot.inputs.set(sendId, {
+      state: stopRequested ? 'processing' : 'completed', reason: null, finalCursor: null,
+    });
+    const result = await runPilotTurn({ chat }, {
+      ...input, mediaPolicy: { version: 1, mode: stopRequested ? 'auto' : 'forbid' },
+    }, deps);
+    assert.deepEqual(result, stopRequested ? { state: 'cancelled' } : {
+      state: 'failed', error: PILOT_MESSAGES.mediaPolicyChanged,
+    });
+    assert.deepEqual(pilot.sent, []);
+    assert.equal(chat.remote?.activeInput, undefined);
+  }
+});
+
+test('pilot retry: an unconfirmed previous user stop keeps its existing recovery guidance', async () => {
+  const original = {
+    requestId: sendId, sessionId: 's-1', startedAt: 1, stopRequested: true,
+    mediaPolicy: { version: 1 as const, mode: 'auto' as const },
+  };
+  const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: original } }));
+  pilot.inputs.set(sendId, { state: 'processing', reason: null, finalCursor: null });
+  pilot.obeysCancel = false;
+  assert.deepEqual(await runPilotTurn({ chat }, { ...input, mediaPolicy: original.mediaPolicy }, deps), {
+    state: 'failed', error: PILOT_MESSAGES.previousTurnRunning,
+  });
+  assert.deepEqual(pilot.sent, []);
+  assert.equal(chat.remote?.activeInput?.stopRequested, true);
+});
+
 test('pilot resumed turn: the startup deadline is measured from the recorded input, not from reconnect', async () => {
   const record = earlierRecord();
   const { chat, pilot, deps } = turnSetup(chatRecord({ remote: { activeInput: record } }));
@@ -325,7 +520,7 @@ test('pilot turn: send retries and reconciliation do not consume the accepted in
   });
   const running = runPilotTurn({ chat }, input, deps);
   await following.promise;
-  assert.deepEqual(writes[0], { requestId: sendId, sessionId: 's-1', startedAt: 1_000 });
+  assert.deepEqual(writes[0], { requestId: sendId, sessionId: 's-1', startedAt: 1_000, mediaPolicy: { version: 1, mode: 'forbid' }, needsSessionSummary: true });
   assert.equal(writes.at(-1)?.acceptedAt, 136_000, 'confirmed acceptance is durable before following the input');
   assert.equal(writes.at(-1)?.startedAt, 1_000, 'the overall turn start is unchanged');
   await delay(20);
@@ -428,7 +623,7 @@ test('every message a cloud turn can end with is translated in every language', 
   const shown = [
     PILOT_MESSAGES.turnFailed, PILOT_MESSAGES.turnFailedRetry, PILOT_MESSAGES.turnCancelled, PILOT_MESSAGES.turnLost,
     PILOT_MESSAGES.rateLimited, PILOT_MESSAGES.temporarilyUnavailable, PILOT_MESSAGES.queueTimeout, PILOT_MESSAGES.stepLimit, PILOT_MESSAGES.modelUnavailable,
-    PILOT_MESSAGES.unavailable, PILOT_MESSAGES.previousTurnRunning,
+    PILOT_MESSAGES.unavailable, PILOT_MESSAGES.previousTurnRunning, PILOT_MESSAGES.mediaPolicyChanged,
     PILOT_MESSAGES.quotaExceeded, PILOT_MESSAGES.authFailed, PILOT_MESSAGES.noWorkspaceAccess, PILOT_MESSAGES.modelNotEntitled,
   ];
   for (const [locale, entries] of Object.entries(translations)) {
@@ -561,6 +756,25 @@ test('pilot turn: nothing is sent while the earlier input cannot be settled', as
   );
   assert.deepEqual(stillRunning.pilot.sent, []);
   assert.equal(stillRunning.chat.remote?.activeInput?.requestId, 'og-turn:chat-1:req-1');
+});
+
+test('pilot turn: a Stop during send acceptance wins over an unreachable follow result', async () => {
+  const { chat, pilot, deps } = turnSetup();
+  let mode: 'auto' | 'forbid' = 'auto';
+  deps.resolveMediaPolicy = async () => ({ version: 1, mode });
+  deps.persist = async () => {
+    const record = chat.remote?.activeInput;
+    if (record?.acceptedAt !== undefined && !record.stopRequested) {
+      record.stopRequested = true;
+      mode = 'forbid';
+      pilot.reachable = false;
+    }
+  };
+  assert.deepEqual(await runPilotTurn({ chat }, { ...input, mediaPolicy: { version: 1, mode: 'auto' } }, deps), { state: 'cancelled' });
+  assert.equal(chat.remote?.activeInput?.requestId, sendId, 'the unreachable stopped input remains recorded');
+  assert.equal(chat.remote?.activeInput?.stopRequested, true);
+  assert.deepEqual(chat.remote?.activeInput?.mediaPolicy, { version: 1, mode: 'auto' });
+  assert.deepEqual(pilot.sent, [sendId]);
 });
 
 test('pilot turn: after a stop request the turn ends as cancelled on Pilot\'s answer', async () => {
@@ -915,12 +1129,21 @@ test('cloud turn: when Pilot does not answer Stop in time, the turn ends here an
 test('cloud turn: a restart leaves the turn running and the next request picks it up to its end', () => fixture(async store => {
   const pilot = new FakePilot();
   await cloudService(store, pilot, async ({ service, restart, runtime, grants }) => {
-    const chat = await service().create({ engine: 'codex', permissionMode: 'on-request' });
+    const chat = await service().create({ engine: 'codex', permissionMode: 'auto' });
     await service().start(chat.id, { requestId: 'req-1', text: 'Make a runner' }, runtime);
     await until(() => pilot.inputs.has(pilotInputRequestId(chat.id, 'req-1')), 'Pilot holds the first input');
     pilot.emit(reply('1', 'Building the runner.'));
     await until(() => service().active.get(chat.id)?.chat.remote?.cursor?.value === '1', 'the first reply is shown');
-    await service().enqueueMessage(chat.id, { requestId: 'req-2', text: 'Add a boss wave' }, runtime.pilotAccess);
+    const queued = await service().enqueueMessage(chat.id, {
+      requestId: 'req-2', text: 'Add a boss wave', paidGenerationPolicy: 'forbid',
+      approvalTimeoutMs: 1500, failFastOnApproval: true,
+    }, runtime.pilotAccess);
+    const queueId = queued.queuedMessages![0].id;
+    await service().updateQueuedMessage(chat.id, queueId, { text: 'Add a boss wave', approvalTimeoutMs: 2000, failFastOnApproval: false });
+    const item = (await onDisk(service(), chat.id)).queuedMessages![0];
+    assert.equal(item.paidGenerationPolicy, 'forbid');
+    assert.equal(item.approvalTimeoutMs, 2000);
+    assert.equal(item.failFastOnApproval, false);
 
     await restart();
     const first = pilotInputRequestId(chat.id, 'req-1');
@@ -946,6 +1169,9 @@ test('cloud turn: a restart leaves the turn running and the next request picks i
     const second = pilotInputRequestId(chat.id, 'req-2');
     await until(() => pilot.sent.length === 2, 'the queued message is sent');
     assert.deepEqual(pilot.sent, [first, second]);
+    assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'auto' }, { version: 1, mode: 'forbid' }]);
+    assert.equal(service().active.get(chat.id)?.approvalTimeoutMs, 2000);
+    assert.equal(service().active.get(chat.id)?.failFastOnApproval, false);
     pilot.finish(second, 'completed');
     const done = await service().waitForChat(chat.id);
     assert.equal(done.state, 'idle', done.error);
@@ -954,6 +1180,126 @@ test('cloud turn: a restart leaves the turn running and the next request picks i
       ['Building the runner.', 'The runner is ready.'],
     );
     assert.deepEqual(pilot.streamsFrom.slice(0, 2), [null, '1'], 'the picked-up turn reads on from the recorded cursor');
+  });
+}));
+
+test('cloud retry: policy tightened after uncertain acceptance rebinds the grant and survives gateway restart', () => fixture(async store => {
+  const pilot = new FakePilot();
+  await cloudService(store, pilot, async ({ service, restart, runtime, grants }) => {
+    const chat = await service().create({ permissionMode: 'auto' });
+    const first = pilotInputRequestId(chat.id, 'retry');
+    const send = pilot.sendInput.bind(pilot);
+    let uncertain = true;
+    pilot.sendInput = (...args) => {
+      const command = send(...args);
+      return {
+        ...command,
+        execute: async () => {
+          const result = await command.execute();
+          if (uncertain) {
+            uncertain = false;
+            await service().updatePreferences({ paidGenerationPolicy: 'forbid' });
+            throw sdkError('result_uncertain');
+          }
+          return result;
+        },
+      };
+    };
+    await service().start(chat.id, { requestId: 'retry', text: 'Create an icon' }, runtime);
+    await until(() => pilot.sent.length === 2, 'restricted replacement runs');
+    const next = pilot.sent[1];
+    assert.equal(pilot.sent[0], first);
+    assert.notEqual(next, first);
+    assert.equal(pilot.inputs.get(first)?.state, 'cancelled');
+    assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'auto' }, { version: 1, mode: 'forbid' }]);
+    assert.equal(service().active.get(chat.id)?.pilotRequestId, next);
+    const saved = await onDisk(service(), chat.id);
+    assert.equal(saved.remote?.activeInput?.requestId, next);
+    assert.equal(saved.remote?.activeInput?.originalRequestId, first);
+    assert.equal((await readGrantFile(store, chat.id))?.requestId, next);
+    await restart();
+    await service().resumePilot(chat.id, runtime);
+    await until(() => grants.adopted.length === 1, 'the replacement grant is adopted');
+    pilot.emit(reply('1', 'Done.'));
+    pilot.finish(next, 'completed');
+    assert.equal((await service().waitForChat(chat.id)).state, 'idle');
+    assert.deepEqual(pilot.sent, [first, next]);
+  });
+}));
+
+test('cloud retry: Stop while policy tightening cancels the old input prevents grant rebinding and replay', () => fixture(async store => {
+  const pilot = new FakePilot();
+  await cloudService(store, pilot, async ({ service, runtime, grants }) => {
+    const chat = await service().create({ permissionMode: 'auto' });
+    const first = pilotInputRequestId(chat.id, 'retry');
+    const send = pilot.sendInput.bind(pilot);
+    pilot.sendInput = (...args) => {
+      const command = send(...args);
+      return { ...command, execute: async () => {
+        await command.execute();
+        await service().updatePreferences({ paidGenerationPolicy: 'forbid' });
+        throw sdkError('result_uncertain');
+      } };
+    };
+    const cancelling = Promise.withResolvers<void>();
+    const cancel = pilot.cancel.bind(pilot);
+    pilot.cancel = (...args) => {
+      const command = cancel(...args);
+      return { ...command, execute: async () => {
+        cancelling.resolve();
+        return command.execute();
+      } };
+    };
+    await service().start(chat.id, { requestId: 'retry', text: 'Create an icon' }, runtime);
+    await cancelling.promise;
+    const stopped = await service().stop(chat.id);
+    assert.equal(stopped.state, 'cancelled');
+    assert.deepEqual(pilot.sent, [first]);
+    assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'auto' }]);
+    assert.equal(pilot.inputs.get(first)?.state, 'cancelled');
+    assert.equal(grants.revoked, 1);
+    assert.equal(await readGrantFile(store, chat.id), null);
+  });
+}));
+
+test('queued media policy: current restrictions win over saved auto without overwriting the chat permission', () => fixture(async store => {
+  const pilot = new FakePilot();
+  await cloudService(store, pilot, async ({ service, runtime }) => {
+    const chat = await service().create({ permissionMode: 'auto' });
+    const first = pilotInputRequestId(chat.id, 'first');
+    await service().start(chat.id, { requestId: 'first', text: 'Start' }, runtime);
+    await until(() => pilot.inputs.has(first), 'Pilot holds first input');
+    const implicit = await service().enqueueMessage(chat.id, { requestId: 'implicit', text: 'Implicit policy' }, runtime.pilotAccess);
+    assert.equal(implicit.queuedMessages?.[0]?.permissionMode, undefined);
+    assert.equal(implicit.queuedMessages?.[0]?.paidGenerationPolicy, undefined);
+    await service().enqueueMessage(chat.id, { requestId: 'explicit', text: 'Explicit auto', permissionMode: 'auto', paidGenerationPolicy: 'auto' }, runtime.pilotAccess);
+    await service().enqueueMessage(chat.id, { requestId: 'forbid', text: 'Policy tightened again', permissionMode: 'auto', paidGenerationPolicy: 'auto' }, runtime.pilotAccess);
+
+    await service().updatePreferences({ autoMultimodalGeneration: false });
+    // In particular, the explicit auto request is constrained by current paid policy even if the chat is auto.
+    pilot.emit(reply('1', 'Started.'));
+    pilot.finish(first, 'completed');
+    const implicitId = pilotInputRequestId(chat.id, 'implicit');
+    await until(() => pilot.inputs.has(implicitId), 'implicit queued input runs');
+    assert.deepEqual(pilot.mediaPolicies.at(-1), { version: 1, mode: 'ask' });
+    pilot.emit(reply('2', 'Implicit done.'));
+    pilot.finish(implicitId, 'completed');
+    const explicitId = pilotInputRequestId(chat.id, 'explicit');
+    await until(() => pilot.inputs.has(explicitId), 'explicit queued input runs');
+    assert.deepEqual(pilot.mediaPolicies.at(-1), { version: 1, mode: 'ask' });
+    assert.equal((await service().get(chat.id)).permissionMode, 'auto');
+
+    await service().update(chat.id, { permissionMode: 'on-request' });
+    await service().updatePreferences({ paidGenerationPolicy: 'forbid' });
+    pilot.emit(reply('3', 'Explicit done.'));
+    pilot.finish(explicitId, 'completed');
+    const forbidId = pilotInputRequestId(chat.id, 'forbid');
+    await until(() => pilot.inputs.has(forbidId), 'forbid queued input runs');
+    assert.deepEqual(pilot.mediaPolicies.at(-1), { version: 1, mode: 'forbid' });
+    assert.equal((await service().get(chat.id)).permissionMode, 'on-request');
+    pilot.emit(reply('4', 'Done.'));
+    pilot.finish(forbidId, 'completed');
+    assert.equal((await service().waitForChat(chat.id)).state, 'idle');
   });
 }));
 
@@ -1040,8 +1386,8 @@ test('cloud turn: a send that stays uncertain keeps the turn running with its gr
     // Pilot takes the input, but neither the send nor the follow-up lookup gets an answer back.
     const send = pilot.sendInput.bind(pilot);
     let answering = false;
-    pilot.sendInput = (sessionId: string, text: string, requestId?: string) => {
-      const command = send(sessionId, text, requestId);
+    pilot.sendInput = (...args) => {
+      const command = send(...args);
       return { ...command, execute: async () => {
         await command.execute();
         if (!answering) throw Object.assign(sdkError('result_uncertain'), { uncertain: true });
@@ -1059,6 +1405,8 @@ test('cloud turn: a send that stays uncertain keeps the turn running with its gr
     assert.equal(waiting.state, 'running', 'an uncertain send concludes nothing');
     assert.equal(waiting.error, undefined);
     assert.equal(waiting.remote?.activeInput?.requestId, first);
+    assert.deepEqual(waiting.remote?.activeInput?.mediaPolicy, { version: 1, mode: 'ask' });
+    assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'ask' }, { version: 1, mode: 'ask' }]);
     assert.equal(grants.revoked, 0, 'the grant Pilot may be using is not revoked');
     assert.equal((await readGrantFile(store, chat.id))?.requestId, first, 'the grant stays kept for the scan');
 
@@ -1072,6 +1420,9 @@ test('cloud turn: a send that stays uncertain keeps the turn running with its gr
     assert.equal(pilot.cancels, 0, 'the turn Pilot may be running is not cancelled');
     assert.equal(grants.revoked, 0);
 
+    // A settings change must not widen or resend the uncertain input; only the queued turn is new.
+    await service().updatePreferences({ paidGenerationPolicy: 'auto' });
+    await service().update(chat.id, { permissionMode: 'auto' });
     answering = true;
     (service() as any).pilotResumeRetryAt.clear();
     await service().resumeDetachedPilotTurns(() => runtime);
@@ -1081,6 +1432,7 @@ test('cloud turn: a send that stays uncertain keeps the turn running with its gr
     pilot.finish(first, 'completed');
     await until(() => pilot.sent.includes(second), 'the queued message goes out once the turn has ended');
     assert.deepEqual(pilot.sent, [first, first, second], 'the first input is never sent as a new one');
+    assert.deepEqual(pilot.mediaPolicies, [{ version: 1, mode: 'ask' }, { version: 1, mode: 'ask' }, { version: 1, mode: 'auto' }]);
     pilot.emit(reply('2', 'Boss wave added.'));
     pilot.finish(second, 'completed');
     const done = await service().waitForChat(chat.id);
@@ -1096,8 +1448,8 @@ test('cloud turn: steering a turn released after an uncertain send cancels its i
     const first = pilotInputRequestId(chat.id, 'req-1');
     const send = pilot.sendInput.bind(pilot);
     let answering = false;
-    pilot.sendInput = (sessionId: string, text: string, requestId?: string) => {
-      const command = send(sessionId, text, requestId);
+    pilot.sendInput = (...args) => {
+      const command = send(...args);
       return { ...command, execute: async () => {
         await command.execute();
         if (!answering) throw Object.assign(sdkError('result_uncertain'), { uncertain: true });
@@ -1117,6 +1469,9 @@ test('cloud turn: steering a turn released after an uncertain send cancels its i
     const second = pilotInputRequestId(chat.id, 'req-2');
     await until(() => pilot.sent.includes(second), 'the new message is sent');
     assert.equal(pilot.inputs.get(first)?.state, 'cancelled', 'the released input is cancelled first');
+    assert.deepEqual(pilot.mediaPolicies, [
+      { version: 1, mode: 'ask' }, { version: 1, mode: 'ask' }, { version: 1, mode: 'ask' },
+    ]);
     pilot.emit(reply('1', 'Puzzle ready.'));
     pilot.finish(second, 'completed');
     assert.equal((await service().waitForChat(chat.id)).state, 'idle');
