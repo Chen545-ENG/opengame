@@ -195,7 +195,7 @@ export function EmbeddedLoginModal(props: EntitlementPromoModalProps) {
           hideGoogleFallback={googleReady && !googleError && !emailStarted}
           renderGoogle={!emailStarted && supportsFedCM && <>
             {!googleError && <div className="om-embedded-auth-google" ref={setGoogleNode} />}
-            {googleReady && !googleError && <p className="amr-auth-sr-only">{t('Google may open an account selection or provider window.')}</p>}
+            {googleReady && !googleError && <p className="sr-only">{t('Google may open an account selection or provider window.')}</p>}
             {googleError && <p role="alert">{t('Sign-in failed. Please try again or choose another sign-in method.')}</p>}
           </>} />}
         {configuration?.providers.includes('google') && googleNode && supportsFedCM && !googleError && !emailStarted && !redirecting && <MotionGoogleOneTap
