@@ -167,6 +167,12 @@ test('Embedded email sign-in and registration preserve the document and drafts; 
           assert.deepEqual(await page.evaluate(() => window.__cspViolations), [], 'initial document has no CSP violation');
           if (method === 'turnstile') {
             assert.equal(await modal.getByLabel('Email address', { exact: true }).count(), 0);
+            const headingBeforeNotice = await modal.locator('.amr-auth-surface').evaluate(surface => {
+              const heading = surface.querySelector('h1');
+              const notice = surface.querySelector('.amr-auth-notice');
+              return Boolean(heading && notice && heading.getBoundingClientRect().bottom <= notice.getBoundingClientRect().top);
+            });
+            assert.equal(headingBeforeNotice, true, 'hosted-only guidance follows the shared heading');
             await modal.getByRole('button', { name: 'Continue on OpenDesign', exact: true }).click();
           } else {
             await modal.getByRole('button', { name: new RegExp(provider + '.*opens hosted sign-in') }).click();

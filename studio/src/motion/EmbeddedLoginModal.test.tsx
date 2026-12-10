@@ -212,3 +212,42 @@ it('retains the hosted Google button until the explicit provider is ready and re
   expect(fallback()).not.toBeNull();
   expect(host.querySelector('.om-embedded-auth-google')).toBeNull();
 });
+
+it('restarts a consumed BFF attempt after a service failure without replaying the request', async () => {
+  let begins = 0;
+  fetcher.mockImplementation(async (url: string) => {
+    if (url.endsWith('/begin')) return Response.json({ ...defaultBegin, attemptId: 'fixture-' + ++begins });
+    if (url.endsWith('/start')) return Response.json({ code: 'EMAIL_DELIVERY_UNAVAILABLE' }, { status: 503 });
+    return new Response(null, { status: 204 });
+  });
+  await render();
+  await fill('email', 'fixture@example.test');
+  await submit();
+  expect(host.textContent).toContain('Verification code delivery is temporarily unavailable');
+  expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+  await submit();
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/start'))).toHaveLength(1);
+  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === 'Start again')!.click(); });
+  expect(begins).toBe(2);
+  expect(fetcher.mock.calls.some(([url]) => url.endsWith('/cancel'))).toBe(true);
+  expect(host.querySelector<HTMLInputElement>('input[type="email"]')?.value).toBe('');
+});
+
+it('keeps challenge-gated email sign-in on the hosted page', async () => {
+  fetcher.mockImplementation(async (url: string) => url.endsWith('/begin')
+    ? Response.json({ ...defaultBegin, embeddedEmailEnabled: false, turnstile: { enabled: true } })
+    : new Response(null, { status: 204 }));
+  const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+  try {
+    await render();
+    expect(host.querySelector('input[type="email"]')).toBeNull();
+    const notice = host.querySelector('.amr-auth-notice');
+    expect(notice?.textContent).toBe('Email sign-in continues on OpenDesign.');
+    expect(host.querySelector('.amr-auth-heading')?.nextElementSibling).toBe(notice);
+    await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === 'Continue on OpenDesign')!.click(); });
+    expect(assign).toHaveBeenCalledOnce();
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/start'))).toBe(false);
+  } finally {
+    assign.mockRestore();
+  }
+});

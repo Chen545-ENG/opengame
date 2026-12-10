@@ -166,13 +166,13 @@ export function EmbeddedLoginModal(props: EntitlementPromoModalProps) {
       <p role="alert">{t('Sign-in failed. Please try again or choose another sign-in method.')}</p>
       <Button variant="primary" type="button" onClick={hosted}>{t('Continue on OpenDesign')}</Button>
     </>}
-    {configuration && !redirecting && !configuration.embeddedEmailEnabled && configuration.providers.includes('email') && <p className="om-muted">{t('Email sign-in continues on OpenDesign.')}</p>}
     {configuration && !redirecting && <EmbeddedAuthForm key={attemptVersion} locale={locale} providers={{
       ...configuration,
       providers: configuration.embeddedEmailEnabled ? configuration.providers : configuration.providers.filter(provider => provider !== 'email'),
     }} transport={transport}
       onAuthenticated={authenticated} onProvider={hosted} onHostedRecovery={hosted}
       hostedRecoveryLabel={t('Continue on OpenDesign')}
+      hostedRecoveryNotice={!configuration.embeddedEmailEnabled && configuration.providers.includes('email') ? t('Email sign-in continues on OpenDesign.') : undefined}
       onRestart={() => { setConfiguration(null); setFailed(false); setEmailStarted(false); setAttemptVersion(value => value + 1); }}
       redirectProviders={['google', 'github', 'apple']} termsUrl="https://open-design.ai/terms" privacyUrl="https://open-design.ai/privacy"
       hideGoogleFallback={googleReady && !googleError && !emailStarted}
