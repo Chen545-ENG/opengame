@@ -206,6 +206,13 @@ export function exportKey(workspaceId: string, jobId: string, name: string): str
   return `workspaces/${workspaceId}/exports/${jobId}/${name}`;
 }
 
+/** Where a game trailer run keeps the game revision it records and the clips it recorded (OPEND-6533). */
+export function gameTrailerStagingPrefix(workspaceId: string, runId: string): string {
+  assertUuid(workspaceId, 'workspaceId');
+  assertUuid(runId, 'runId');
+  return `workspaces/${workspaceId}/trailers/${runId}/`;
+}
+
 export function archiveKey(workspaceId: string, archiveId: string): string {
   assertUuid(workspaceId, 'workspaceId');
   assertUuid(archiveId, 'archiveId');

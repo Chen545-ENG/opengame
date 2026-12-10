@@ -1858,11 +1858,20 @@ export function gameTrailerComposition(game: Pick<GameCard,'title'|'description'
   const files=[{path:'index.html',content:html},{path:'compositions/title-card.html',content:titleCard},{path:'compositions/end-card.html',content:endCard},{path:'trailer.json',content:JSON.stringify(composition,null,2)}];
   return {composition,html,files};
 }
+/**
+ * Runs trailers outside this process (OPEND-6533). `start` takes a run the trailer store has just begun, with the
+ * folder that holds the game revision to record, and returns once it no longer needs that folder. `advance` moves an
+ * unfinished run on as far as the work it waits for allows, and returns the run as recorded.
+ */
+export type GameTrailerRunner = {
+  start(run: { gameId: string; publicId: string; runId: string; mode: 'default' | 'playable_fail_close'; game: GameCard; gameDir: string; job: StoredGameTrailer }): Promise<void>;
+  advance(gameId: string, job: StoredGameTrailer): Promise<StoredGameTrailer>;
+};
 const activeGameTrailers = new Map<string,{runId:string;promise:Promise<void>}>();
 type StoredTrailer = StoredGameTrailer;
 function trailerOwnerAlive(pid:number|undefined){if(pid===undefined||!Number.isInteger(pid)||pid<=0)return false;try{process.kill(pid,0);return true;}catch(error){return (error as NodeJS.ErrnoException).code==='EPERM';}}
 const trailerRunning = (status:GameTrailerStatus)=>['recording','composing','rendering'].includes(status);
-const publicTrailer = ({runId:_runId,ownerPid:_ownerPid,...job}:StoredTrailer):GameTrailer=>job;
+const publicTrailer = ({runId:_runId,ownerPid:_ownerPid,exportJobId:_exportJobId,claimedAt:_claimedAt,retrying:_retrying,...job}:StoredTrailer):GameTrailer=>job;
 export function trailerTransition(previous:GameTrailerStatus,next:GameTrailerStatus) {
   return next==='failed'&&trailerRunning(previous)||({recording:'composing',composing:'rendering',rendering:'ready'} as Record<string,string>)[previous]===next;
 }
@@ -2495,6 +2504,11 @@ export class GameProjects {
   setMediaStore(store: GameMediaStore) {
     this.configuredMedia = store;
   }
+  private trailerRunner?: GameTrailerRunner;
+  /** Runs this workspace's trailers outside this process: the cloud records them on worker-render (OPEND-6533). */
+  setTrailerRunner(runner: GameTrailerRunner) {
+    this.trailerRunner = runner;
+  }
   private get trailers(): GameTrailerStore { return this.configuredTrailers ?? this.diskTrailers; }
   private get media(): GameMediaStore { return this.configuredMedia ?? this.diskMedia; }
   /** The desktop's trailer progress: `trailer/job.json` in the trailer folder, owned by a local process. */
@@ -2506,6 +2520,12 @@ export class GameProjects {
     // The workspace lock of `startTrailer` already lets one start through at a time.
     begin: async (gameId, trailer) => { await this.diskTrailers.save(gameId, trailer); return trailer; },
     save: async (gameId, trailer) => saveJson(await safeFile(await this.trailerStorage(gameId), 'trailer/job.json', true), trailer),
+    replace: async (gameId, expected, next) => {
+      const current = await this.diskTrailers.read(gameId);
+      if (current?.runId !== expected.runId || current.updatedAt !== expected.updatedAt || !trailerRunning(current.status)) return false;
+      await this.diskTrailers.save(gameId, next);
+      return true;
+    },
     ownerAlive: async (_gameId, trailer) => trailerOwnerAlive(trailer.ownerPid),
     keepAlive: () => () => {},
     // The trailer folder of a workspace game goes with the game's folder.
@@ -5537,7 +5557,9 @@ server.listen(port, '127.0.0.1', () => {
     const {resolvedId,root}=await this.trailerLocation(id);
     let job=await this.trailers.read(resolvedId);
     if(!job)return null;
-    if(trailerRunning(job.status)&&activeGameTrailers.get(root)?.runId!==job.runId&&!(await this.trailers.ownerAlive(resolvedId,job))){
+    // A run another process works on is moved on by asking about the work it waits for.
+    if(trailerRunning(job.status)&&this.trailerRunner)job=await this.trailerRunner.advance(resolvedId,job);
+    else if(trailerRunning(job.status)&&activeGameTrailers.get(root)?.runId!==job.runId&&!(await this.trailers.ownerAlive(resolvedId,job))){
       job={...job,status:'failed',error:'Trailer interrupted by a service restart. Start again; existing clips were preserved.',updatedAt:new Date().toISOString()};
       await this.trailers.save(resolvedId,job);
     }
@@ -5580,6 +5602,16 @@ server.listen(port, '127.0.0.1', () => {
     const runId=randomUUID(),job:StoredTrailer={runId,ownerPid:process.pid,status:'recording',progress:0,clips:[],updatedAt:new Date().toISOString()};
     const current=await this.trailers.begin(resolvedId,job);
     if(current.runId!==runId)return publicTrailer(current);
+    if(this.trailerRunner){
+      try{
+        await this.trailerRunner.start({gameId:resolvedId,publicId:id,runId,mode,game,gameDir:copy?.dir??(await this.locate(id)).dir,job});
+      }catch(error){
+        const failed:StoredTrailer={...job,status:'failed',error:('Recording failed: '+(error instanceof Error?error.message:String(error))).slice(0,2000),updatedAt:new Date().toISOString()};
+        await this.trailers.save(resolvedId,failed);
+        return publicTrailer(failed);
+      }
+      return publicTrailer((await this.trailers.read(resolvedId))??job);
+    }
     const stopKeepingAlive=this.trailers.keepAlive(resolvedId,runId);
     const promise=Promise.resolve().then(async()=>{
       try{
@@ -5627,18 +5659,29 @@ server.listen(port, '127.0.0.1', () => {
     const located=await this.locate(game.id);
     // A copied revision brings its own metadata, so the cover path and file come from the same revision.
     const stored:StoredGame=options.gameDir?JSON.parse(await readFile(path.join(options.gameDir,'game.json'),'utf8')):await this.gameMetadata(located);
-    let coverSource:string,coverPath:string;
-    if(stored.cover&&!/^(?:[a-z]+:|\/)/i.test(stored.cover)){
-      coverSource=await safeFile(options.gameDir??located.dir,stored.cover);coverPath='assets/cover'+path.extname(stored.cover).toLowerCase();
-    }else{
-      coverSource=await safeFile(root,'trailer/poster.png',true);coverPath='assets/cover.png';
-      const {ffmpeg}=verificationBinaries();const poster=await execute(ffmpeg,['-y','-ss','0.5','-i',await safeFile(root,clips[0]),'-frames:v','1',coverSource],root,30000);
-      if(poster.code)throw new GameError('Could not create a local gameplay poster: '+poster.stderr.slice(-500));
-    }
+    const {file:coverSource,path:coverPath}=await this.trailerCover(root,options.gameDir??located.dir,stored,clips[0]);
     await project.importAsset((await project.get()).revision,coverSource,coverPath);
     const {files}=gameTrailerComposition(game,media,coverPath,{withAudio:options.withAudio,mode:options.mode});
     await project.writeFiles((await project.get()).revision,files);
     return projectId;
+  }
+  /** The trailer's cover: the game's own cover image, or a frame of the first clip, and its path in the trailer project. */
+  private async trailerCover(root:string,gameDir:string,stored:StoredGame,firstClip:string):Promise<{file:string;path:string}> {
+    if(stored.cover&&!/^(?:[a-z]+:|\/)/i.test(stored.cover))return {file:await safeFile(gameDir,stored.cover),path:'assets/cover'+path.extname(stored.cover).toLowerCase()};
+    const file=await safeFile(root,'trailer/poster.png',true);
+    const {ffmpeg}=verificationBinaries();const poster=await execute(ffmpeg,['-y','-ss','0.5','-i',await safeFile(root,firstClip),'-frames:v','1',file],root,30000);
+    if(poster.code)throw new GameError('Could not create a local gameplay poster: '+poster.stderr.slice(-500));
+    return {file,path:'assets/cover.png'};
+  }
+  /**
+   * Records a trailer's gameplay clips and picks its cover, and composes and renders nothing (OPEND-6533): the cloud
+   * records on worker-render and leaves the rest to the api. Clips are relative to `root`; the cover file is absolute.
+   */
+  async recordTrailerClips(id:string,runId:string,mode:'default'|'playable_fail_close'='default'):Promise<{root:string;clips:string[];hasAudio:boolean;cover:{file:string;path:string}}> {
+    const {root}=await this.trailerLocation(id,true);
+    const recorded=await this.recordTrailer(id,root,runId,async()=>{},{mode});
+    const located=await this.locate(id);
+    return {root,...recorded,cover:await this.trailerCover(root,located.dir,await this.gameMetadata(located),recorded.clips[0])};
   }
   protected async renderTrailer(projectId:string,options:{withAudio?:boolean}={}):Promise<string> {
     // Preflight existing files so exportExpectation's ensureRuntime(false) cannot install dependencies.

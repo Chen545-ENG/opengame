@@ -50,6 +50,7 @@ import {
   type CloudMotionProjectSummary,
 } from './cloud/motion-projects.ts';
 import { shelfGameMediaStore } from './cloud/shelf/game-media.ts';
+import { cloudTrailerRunner, type CloudTrailerServices } from './cloud/game-trailer.ts';
 import { configuredRemixShelf } from './cloud/shelf-remix.ts';
 import { cloudDataDir, cloudDataKey, isCloudDataOwner, listCloudDataOwners, type CloudDataOwner } from '../shared/cloud-data-dir.ts';
 import { runtimeEnv } from '../shared/runtime-env.ts';
@@ -116,6 +117,11 @@ export type CloudBridgeOptions = {
    * it to PostgreSQL. It applies only with Shelf, where the trailer video and playtest screenshots are kept.
    */
   trailers?: GameTrailerStoresByOwner;
+  /**
+   * The api services that record trailers on `worker-render` and render them with the cloud export (OPEND-6533).
+   * Without them, a cloud trailer runs in the api process, which has no FFmpeg; the api always passes them.
+   */
+  trailerServices?: CloudTrailerServices;
   /**
    * Where Design Studio records, versions and receipts are kept (OPEND-6489); the api binds it to PostgreSQL. It
    * applies only with Shelf, where the design files are, together with `designPreviewBase`; without both, design
@@ -313,9 +319,14 @@ export async function createCloudBridge(
       if (shelf) {
         const projects = games.gameProjectsFor(store.directory);
         projects.setShelfClient(shelf, dataDir);
-        projects.setMediaStore(shelfGameMediaStore({ client: shelf, ownerKey: key }));
+        const media = shelfGameMediaStore({ client: shelf, ownerKey: key });
+        projects.setMediaStore(media);
         if (options.games) projects.setGameStore(options.games.forOwner(owner));
-        if (options.trailers) projects.setTrailerStore(options.trailers.forOwner(owner));
+        if (options.trailers) {
+          const trailers = options.trailers.forOwner(owner);
+          projects.setTrailerStore(trailers);
+          if (options.trailerServices) projects.setTrailerRunner(cloudTrailerRunner({ services: options.trailerServices, owner, trailers, media }));
+        }
         if (designStores) {
           const library = options.library;
           designStores.projects.designProjectsFor(store.directory).setStores({

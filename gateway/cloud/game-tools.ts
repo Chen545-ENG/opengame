@@ -15,6 +15,8 @@
  *   saves `assets/cover.png`, which Pilot's commit puts in the revision. The tool checks the file is there and not blank, and points
  *   the game's cover at it.
  * - `set_status` and `update_meta` change the game record through the local MCP code path.
+ * - `trailer` starts a trailer of the committed revision, or reads its progress (OPEND-6533): the revision is recorded
+ *   on worker-render and rendered with the cloud export, and the MP4 is kept in Shelf beside the game.
  *
  * Reading files, simulating logic and playtesting are not offered here (OPEND-6301): the Agent reads the mounted
  * project directory and plays the game in its own sandbox.
@@ -49,6 +51,7 @@ export const CLOUD_GAME_TOOL_NAMES = [
   'openmotion_game_set_status',
   'openmotion_game_update_meta',
   'openmotion_game_publish',
+  'openmotion_game_trailer',
 ] as const;
 
 export type CloudGameToolCall = {
@@ -476,6 +479,11 @@ export function createCloudGameTools(options: CloudGameToolsOptions): CloudGameT
         return { ...await games.get(gameId), hasLogicModule: files.some(file => file.path === 'logic.js'), files, revision };
       }
       if (tool === 'capture_cover') return { ...await captureCover(games, location, revision), revision };
+      if (tool === 'trailer') {
+        if (call.args.action === 'start') return { ...await games.startTrailer(gameId, { mode: call.args.mode === 'playable_fail_close' ? 'playable_fail_close' : 'default' }), revision };
+        if (call.args.action === 'status') return { ...await games.trailer(gameId), revision };
+        throw fail('Trailer action must be start or status', 400, 'invalid_action');
+      }
 
       const snapshot = await materialize(games, location, revision);
       try {

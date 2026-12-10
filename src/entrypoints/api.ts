@@ -143,7 +143,7 @@ import {
   PAT_PILOT_SESSION_PREFIX,
 } from '../auth/session.ts';
 import { intersectScopesWithRole } from '../auth/store.ts';
-import { resolveOptionalTrackingAuth } from '../auth/middleware.ts';
+import { PILOT_TURN_SCOPES, resolveOptionalTrackingAuth } from '../auth/middleware.ts';
 import { timingSafeStringEqual } from '../auth/store.ts';
 import { trackingTurnRuns, trackingWorks, workFeedback } from '../db/schema/tracking-v2.ts';
 import {
@@ -289,7 +289,7 @@ import { assertWorkspaceWritable, hasMinRole, hasScope, isWorkspaceWritable, req
 import { CloudError, featureDeferredP2, isCloudError } from '../contracts/errors.ts';
 import type { PilotTurnStores } from '../contracts/pilot-turns.ts';
 import type { StoragePort } from '../contracts/storage.ts';
-import { readRetrySaveRequestId } from '../contracts/jobs.ts';
+import { readRetrySaveRequestId, type RenderExportPayloadMap } from '../contracts/jobs.ts';
 import { createDbHandle, type Database, type DbHandle } from '../db/client.ts';
 import { asInsert, asUpdate } from '../db/helpers.ts';
 import { jobs } from '../db/schema/jobs.ts';
@@ -299,7 +299,7 @@ import { createLogger, type Logger } from '../infra/logger.ts';
 import { WindowedRateLimiter, resolveTrustedClientIp } from '../infra/request-rate-limit.ts';
 import { cspReportRoutes, STUDIO_CSP_REPORT_PATH } from '../routes/csp-report.ts';
 import { embeddedAuthConfigured } from '../auth/embedded-auth.ts';
-import { QueueService } from '../infra/queues.ts';
+import { gameTrailerRecordJobId, QueueService } from '../infra/queues.ts';
 import { readAssetPreviews, type AssetReadPreviewDeps } from '../services/asset-read-previews.ts';
 import {
   METRICS_CONTENT_TYPE,
@@ -356,7 +356,7 @@ import { createSessionsRouter } from '../routes/sessions.ts';
 import { AssetLibraryService } from '../services/asset-library-service.ts';
 import { AssetNamesService } from '../services/asset-names-service.ts';
 import { CatalogService } from '../services/catalog-service.ts';
-import { ExportService } from '../services/export-service.ts';
+import { ExportService, type ExportJobRecord, type StartExportOptions } from '../services/export-service.ts';
 import { createPlatformModelGateway, type PlatformModelGateway } from '../services/model-gateway.ts';
 import { ProjectArchiveService } from '../services/project-archive-service.ts';
 import { createOrCloneProject } from '../services/project-creation.ts';
@@ -370,7 +370,7 @@ import {
 import { VersionHistoryService } from '../services/version-history-service.ts';
 import { WelcomeBootstrapService } from '../services/welcome-bootstrap.ts';
 import { WorkRoundsService } from '../services/work-rounds-service.ts';
-import { WorkspaceService } from '../services/workspace-service.ts';
+import { WorkspaceService, type CreateProjectInput } from '../services/workspace-service.ts';
 import {
   createDisklessStudioApp,
   type DisklessStudioDeps,
@@ -663,6 +663,18 @@ type CloudLibraryVersionFile = {
   sizeBytes: number;
   shelf: { projectId: string; path: string; revision: string };
 };
+/** What a cloud trailer uses of the api (OPEND-6533); mirrors `CloudTrailerServices` in `gateway/cloud/game-trailer.ts`. */
+interface CloudTrailerServices {
+  storage: StoragePort;
+  enqueueRecord(payload: RenderExportPayloadMap['game_trailer_record']): Promise<void>;
+  recordJobState(runId: string): Promise<'pending' | 'completed' | 'failed' | 'missing'>;
+  createProject(ctx: AuthContext, input: CreateProjectInput): Promise<{ projectId: string }>;
+  startExport(ctx: AuthContext, projectId: string, options: StartExportOptions): Promise<{ job: Pick<ExportJobRecord, 'id'> }>;
+  getExport(ctx: AuthContext, jobId: string): Promise<Pick<ExportJobRecord, 'state' | 's3Key' | 'errorMessage'>>;
+  authContext(owner: { workspaceId: string; userId: string }): AuthContext;
+  subscribe(channel: string, onEvent: (event: unknown) => void): Promise<() => Promise<void>>;
+  readonly runtimeRoot: string;
+}
 interface CloudBridgeModule {
   createCloudBridge(options: {
     dataDir: string;
@@ -690,6 +702,7 @@ interface CloudBridgeModule {
     };
     trackingHooks?: CloudTrackingBridgeHooks;
     resolveTrackingActor?: (owner: CloudDataOwner) => Promise<CloudTrackingBridgeActor | null | undefined>;
+    trailerServices?: CloudTrailerServices;
   }): Promise<CloudBridge>;
 }
 
@@ -807,6 +820,39 @@ export function amrPilotPatSession(
  * binds its library here when it is created and the bridge reaches it through this indirection.
  */
 let cloudLibraryIndexer: AssetLibraryService | undefined;
+/** The running app's trailer services, bound like the library when the app is created (OPEND-6533). */
+let cloudTrailerServices: CloudTrailerServices | undefined;
+const boundTrailerServices = (): CloudTrailerServices => {
+  if (!cloudTrailerServices) throw new Error('Cloud trailers are not available before the api app is created');
+  return cloudTrailerServices;
+};
+const delegatedCloudTrailerServices: CloudTrailerServices = {
+  get storage() { return boundTrailerServices().storage; },
+  get runtimeRoot() { return boundTrailerServices().runtimeRoot; },
+  enqueueRecord: payload => boundTrailerServices().enqueueRecord(payload),
+  recordJobState: runId => boundTrailerServices().recordJobState(runId),
+  createProject: (ctx, input) => boundTrailerServices().createProject(ctx, input),
+  startExport: (ctx, projectId, options) => boundTrailerServices().startExport(ctx, projectId, options),
+  getExport: (ctx, jobId) => boundTrailerServices().getExport(ctx, jobId),
+  authContext: owner => boundTrailerServices().authContext(owner),
+  subscribe: (channel, onEvent) => boundTrailerServices().subscribe(channel, onEvent),
+};
+
+/**
+ * The identity a cloud trailer's project and export run under: the person themself, as the Agent that started the
+ * trailer, never above editor. The trailer tool already checked their write access when the run started.
+ */
+export function cloudTrailerAuthContext(owner: { workspaceId: string; userId: string }, authMode: AuthContext['authMode']): AuthContext {
+  return { workspaceId: owner.workspaceId, userId: owner.userId, role: 'editor', scopes: PILOT_TURN_SCOPES, authMode, authMethod: 'pilot_turn', entry: 'mcp', effectiveWriteAccess: 'writable' };
+}
+
+/** BullMQ states of a trailer's recording job, folded into whether it may still finish. */
+export async function trailerRecordJobState(queue: Pick<ApiQueuesPort['renderExport'], 'getJob'>, runId: string): Promise<'pending' | 'completed' | 'failed' | 'missing'> {
+  const job = await queue.getJob(gameTrailerRecordJobId(runId));
+  if (!job) return 'missing';
+  const state = await job.getState();
+  return state === 'completed' ? 'completed' : state === 'failed' ? 'failed' : state === 'unknown' ? 'missing' : 'pending';
+}
 let activeCloudBridgeTrackingHooks: CloudTrackingBridgeHooks | undefined;
 
 const delegatedCloudBridgeTrackingHooks: CloudTrackingBridgeHooks = {
@@ -908,6 +954,8 @@ export function loadCloudBridge(config: Pick<AppConfig,
             games: createPgGameStores(db),
             // Used with Shelf only, where the trailer video is kept.
             trailers: createPgGameTrailerStores(db),
+            // Records trailers on worker-render and renders them with the cloud export (OPEND-6533).
+            trailerServices: delegatedCloudTrailerServices,
             // Which projects each conversation may read or write; game tools of a Pilot turn check it (OPEND-6489).
             projects: createPgChatProjectStores(db),
             // Attached Motion projects are listed and checked against the workspace's projects (OPEND-6673, OPEND-6781).
@@ -3598,6 +3646,17 @@ export function createApiApp(deps: CreateApiAppDeps): {
     presignGetTtlSec: config.S3_PRESIGN_GET_TTL_SEC,
     cloudTracking,
   });
+  cloudTrailerServices = {
+    storage,
+    runtimeRoot,
+    enqueueRecord: async payload => { await queues.enqueueRenderExport('game_trailer_record', payload); },
+    recordJobState: runId => trailerRecordJobState(queues.renderExport, runId),
+    createProject: (ctx, input) => workspace.createProject(ctx, input),
+    startExport: (ctx, projectId, options) => exportsService.startExport(ctx, projectId, options),
+    getExport: (ctx, jobId) => exportsService.getExport(ctx, jobId),
+    authContext: owner => cloudTrailerAuthContext(owner, config.AUTH_MODE),
+    subscribe: (channel, onEvent) => eventBus.subscribe(channel, event => onEvent(event)),
+  };
   const importAssets = new CloudImportAssetsService({
     store: createPgImportAssetsStore(db, { storage, library }),
     storage,
