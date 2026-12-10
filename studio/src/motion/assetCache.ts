@@ -31,10 +31,12 @@ const ASSET_HISTORY_CACHE_TTL_MS = 10_000;
 const MAX_ASSET_LIST_CACHE = 24;
 
 let listGeneration = 0;
+let listRequestSeq = 0;
 let historyGeneration = 0;
 
 const assetListCache = new Map<string, { value: AssetListResult; expiresAt: number }>();
 const inflightAssetLists = new Map<string, Promise<AssetListResult>>();
+const latestAssetListSeq = new Map<string, number>();
 
 let cachedAssetHistory: { value: AssetHistorySnapshot; expiresAt: number } | null = null;
 let inflightAssetHistory: Promise<AssetHistorySnapshot> | null = null;
@@ -91,6 +93,7 @@ export function invalidateAssetListCache(): void {
   listGeneration++;
   assetListCache.clear();
   inflightAssetLists.clear();
+  latestAssetListSeq.clear();
 }
 
 export async function runCachedAssetList(
@@ -113,8 +116,10 @@ export async function runCachedAssetList(
   }
 
   const gen = listGeneration;
+  const seq = ++listRequestSeq;
+  latestAssetListSeq.set(key, seq);
   const run = fetcher(normalized).then(result => {
-    if (isClientCacheEnabled() && gen === listGeneration) {
+    if (isClientCacheEnabled() && gen === listGeneration && latestAssetListSeq.get(key) === seq) {
       touchAssetListCache(key, result);
     }
     return result;
@@ -124,6 +129,9 @@ export async function runCachedAssetList(
   return run.finally(() => {
     if (inflightAssetLists.get(key) === run) {
       inflightAssetLists.delete(key);
+    }
+    if (latestAssetListSeq.get(key) === seq) {
+      latestAssetListSeq.delete(key);
     }
   });
 }

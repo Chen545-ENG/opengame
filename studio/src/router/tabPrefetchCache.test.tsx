@@ -14,6 +14,7 @@ vi.mock('./lazyPages', () => ({
 
 import { designClient, clearDesignCatalogCache, peekCachedDesignSkills, peekCachedDesignTemplates, prefetchDesignScene } from '../design/designClient';
 import { useAssetBrowser } from '../motion/AssetBrowser';
+import { runCachedAssetList, type AssetListResult } from '../motion/assetCache';
 import {
   assetRequest,
   invalidateAssetHistoryCache,
@@ -251,6 +252,66 @@ describe('top-bar & chat tab prefetch caches', () => {
 
     await assetRequest({ action: 'delete', assetId: 'asset-img-1' });
     expect(peekCachedAssetList(listArgs)).toBeUndefined();
+  });
+
+  it('prevents a slower earlier list request from overwriting a newer forced refresh in cache', async () => {
+    const listArgs = { modality: 'image' as const, query: 'hero.png', sort: 'newest', offset: 0, limit: 40 };
+    let resolveSlow!: (value: AssetListResult) => void;
+    let resolveFast!: (value: AssetListResult) => void;
+    const slow = new Promise<AssetListResult>(resolve => { resolveSlow = resolve; });
+    const fast = new Promise<AssetListResult>(resolve => { resolveFast = resolve; });
+
+    const firstRun = runCachedAssetList(listArgs, () => slow);
+    const secondRun = runCachedAssetList(listArgs, () => fast, { force: true });
+
+    resolveFast({ assets: [], total: 0, nextOffset: null });
+    await secondRun;
+    expect(peekCachedAssetList(listArgs)).toEqual({ assets: [], total: 0, nextOffset: null });
+
+    resolveSlow({ assets: [sampleAsset], total: 1, nextOffset: null });
+    await firstRun;
+    expect(peekCachedAssetList(listArgs)).toEqual({ assets: [], total: 0, nextOffset: null });
+  });
+
+  it('does not force-refetch cached tabs after a prior Enter submit on another tab', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      if (parsed.arguments?.action === 'list') {
+        return jsonResponse({ assets: [sampleAsset], total: 1, nextOffset: null });
+      }
+      return jsonResponse({ ok: true });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    activeRoots.push(root);
+    let latest!: ReturnType<typeof useAssetBrowser>;
+    function Harness({ kind }: { kind: 'all' | 'image' }) {
+      latest = useAssetBrowser({ kind, active: true });
+      return null;
+    }
+    const waitTick = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+
+    await act(async () => { root.render(<Harness kind="all" />); });
+    await waitTick();
+    const initialCalls = fetchMock.mock.calls.length;
+
+    // Press Enter on empty All search -> forces one fresh request.
+    await act(async () => { latest.submitQuery(''); });
+    await waitTick();
+    expect(fetchMock.mock.calls.length).toBe(initialCalls + 1);
+
+    // Switch to Images, then back to All within the cache TTL -> must hit cache, not force-refetch.
+    await act(async () => { root.render(<Harness kind="image" />); });
+    await waitTick();
+    const callsAfterImage = fetchMock.mock.calls.length;
+
+    await act(async () => { root.render(<Harness kind="all" />); });
+    await waitTick();
+    expect(fetchMock.mock.calls.length).toBe(callsAfterImage);
+    expect(latest.data?.assets[0]?.id).toBe('asset-img-1');
   });
 
   it('caches Design Studio templates and skills via prefetchDesignScene', async () => {
