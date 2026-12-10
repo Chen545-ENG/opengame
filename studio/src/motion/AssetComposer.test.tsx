@@ -3003,17 +3003,16 @@ it('passes frames upload target on drop and paste in video frames mode and submi
   expect(onUploadFiles).toHaveBeenCalledWith([imgA, imgB], 'drop', { mode: 'frames', supportsEndFrame: true });
 
   onUploadFiles.mockClear();
-  const pasted = new File(['clip'], 'clip.png', { type: 'image/png' });
   const pasteEvent = new Event('paste', { bubbles: true, cancelable: true });
   Object.defineProperty(pasteEvent, 'clipboardData', {
     value: {
       getData: () => '',
-      items: [{ kind: 'file', type: 'image/png', getAsFile: () => pasted }],
-      files: [pasted],
+      items: [imgA, imgB].map(file => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+      files: [imgA, imgB],
     },
   });
   await act(async () => document.body.dispatchEvent(pasteEvent));
-  expect(onUploadFiles).toHaveBeenCalledWith([pasted], 'paste', { mode: 'frames', supportsEndFrame: true });
+  expect(onUploadFiles).toHaveBeenCalledWith([imgA, imgB], 'paste', { mode: 'frames', supportsEndFrame: true });
 
   // Once both frames are attached, dragging signals drop-blocked and submit sends both roles.
   generate.mockResolvedValueOnce({ job: { id: 'frames-job-1' } });
