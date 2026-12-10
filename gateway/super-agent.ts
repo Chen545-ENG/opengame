@@ -2605,6 +2605,11 @@ function mergeStoredChat(chat: SuperAgentChat, base: StoredChatBase, stored: Sto
 const PILOT_TURN_HEARTBEAT_MS = 15_000;
 /** Safety reconcile poll interval for cross-replica SSE subscribers when Redis Pub/Sub is active. */
 const CLUSTER_EXTERNAL_RECONCILE_MS = 15_000;
+/**
+ * Extra headroom above `PILOT_STOP_CONFIRM_MS` for cross-replica `stop` control requests so the
+ * turn-holding replica can finish Pilot cancel confirmation, persist the final state, and send its ack.
+ */
+export const CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS = 3_000;
 
 interface RemoteStreamMirror {
   chat?: SuperAgentChat;
@@ -2760,11 +2765,18 @@ export class SuperAgentConversations {
     return err;
   }
 
+  private remoteStopControlTimeoutMs(): number {
+    return (this.options.pilotStopConfirmMs ?? PILOT_STOP_CONFIRM_MS) + CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS;
+  }
+
   private async requestRemoteChatControl(
     id: string,
     command: Parameters<SuperAgentOwnerCluster['requestChatControl']>[1],
   ): Promise<SuperAgentControlResult | null> {
     if (!this.cluster) return null;
+    if (command.kind === 'stop') {
+      return this.cluster.requestChatControl(id, command, this.remoteStopControlTimeoutMs());
+    }
     let ack = await this.cluster.requestChatControl(id, command);
     if (!ack && await this.turns.heldElsewhere(id)) {
       ack = await this.cluster.requestChatControl(id, command);
@@ -4885,6 +4897,7 @@ export class SuperAgentConversations {
     try {
       if (!isSuperAgentId(id)) throw new Error('CONVERSATION_NOT_FOUND');
       let acquiredHold = await this.turns.hold(id, holdToken);
+      let remoteStopAcked = false;
       if (!acquiredHold) {
         if (!this.cluster) throw new Error(TURN_HELD_ELSEWHERE);
         const current = await this.get(id);
@@ -4909,6 +4922,9 @@ export class SuperAgentConversations {
               userCancelled: true,
             });
             if (ack && !ack.ok) throw this.controlResultError(ack);
+            if (ack?.ok) {
+              remoteStopAcked = true;
+            }
             if (!ack) {
               if (await this.turns.heldElsewhere(id)) {
                 throw new CloudTurnError(
@@ -4937,6 +4953,11 @@ export class SuperAgentConversations {
       releaseControl = await this.attachChatControl(id, holdToken);
       const chat = await this.get(id);
       if (isReplay(chat, input.requestId, requestHash)) return this.get(id);
+      // Mirror same-replica steer: if the remote holder processed our stop and Pilot did not
+      // confirm stopping within the confirm window, reject before appending the follow-up message.
+      if (remoteStopAcked && deploymentMode() === 'cloud' && chat.remote?.activeInput) {
+        throw new Error(PILOT_MESSAGES.previousTurnRunning);
+      }
       // A cloud turn this process let go of because Pilot gave no answer still runs until it is picked up again
       // (OPEND-6671): a follow-up waits for it rather than cancelling it. Steering still replaces it: the turn below
       // cancels the earlier input first and sends only once Pilot confirms.

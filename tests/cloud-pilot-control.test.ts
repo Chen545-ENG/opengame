@@ -17,6 +17,7 @@ import { designProjectsFor } from '../design-projects.ts';
 import type { AmrPilotGrant } from '../src/auth/amr-pilot-auth.ts';
 import {
   PILOT_MESSAGES,
+  PILOT_STOP_CONFIRM_MS,
   pilotFailureMessage,
   pilotInputRequestId,
   resumePilotTurn,
@@ -27,6 +28,7 @@ import {
   type PilotTurnDeps,
 } from '../gateway/cloud/pilot/run.ts';
 import {
+  CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS,
   SuperAgentConversations,
   setConversationStores,
   setPilotTurnStore,
@@ -43,7 +45,10 @@ import type { CloudTrackingBridgeActor, CloudTrackingBridgeHooks } from '../shar
 import { readWorkspacePaidGenerationPolicy } from '../gateway/settings-storage.ts';
 import { PILOT_TURN_HOLD_TTL_MS, type PilotTurnStore, type StoredPilotGrant } from '../src/contracts/pilot-turns.ts';
 import { turnHolderValue } from '../src/services/agent-turns.ts';
-import { createMemorySuperAgentClusterHub } from '../src/services/super-agent-cluster.ts';
+import {
+  DEFAULT_CLUSTER_CONTROL_TIMEOUT_MS,
+  createMemorySuperAgentClusterHub,
+} from '../src/services/super-agent-cluster.ts';
 import type { AgentRunEvent } from '../shared/agent-runtimes.ts';
 import type { SuperAgentChat, SuperAgentPilotInput, SuperAgentResourceAttachment } from '../shared/super-agent.ts';
 import { applyChatPatch, type SuperAgentChatPatch } from '../shared/super-agent-stream.ts';
@@ -75,6 +80,10 @@ class FakePilot {
   reachable = true;
   /** Whether a cancel ends the inputs Pilot is running. */
   obeysCancel = true;
+  /** Optional delay before `cancel().execute()` responds (simulates slow Pilot cancel). */
+  cancelDelayMs = 0;
+  /** Optional delay after `cancel().execute()` returns before inputs transition to cancelled. */
+  cancelTerminalDelayMs = 0;
   initialInputState: 'queued' | 'processing' = 'processing';
   private readonly changed = new Set<() => void>();
 
@@ -145,11 +154,21 @@ class FakePilot {
   cancel(_sessionId: string, requestId = `cancel-${this.cancels}`) {
     return {
       requestId,
-      execute: async () => {
+      execute: async (signal?: AbortSignal) => {
+        if (this.cancelDelayMs > 0) {
+          await delay(this.cancelDelayMs, undefined, { signal, ref: false });
+        }
         this.ask();
         this.cancels += 1;
         if (this.obeysCancel) {
-          for (const [id, held] of this.inputs) if (held.state === 'processing' || held.state === 'queued') this.finish(id, 'cancelled', 'aborted');
+          const markCancelled = () => {
+            for (const [id, held] of this.inputs) if (held.state === 'processing' || held.state === 'queued') this.finish(id, 'cancelled', 'aborted');
+          };
+          if (this.cancelTerminalDelayMs > 0) {
+            setTimeout(markCancelled, this.cancelTerminalDelayMs).unref();
+          } else {
+            markCancelled();
+          }
         }
         return { commandId: `cmd-${requestId}` };
       },
@@ -2596,44 +2615,64 @@ test('multi-replica (OPEND-6159): stop, approve, steer, sendQueuedMessageNow, co
       await (replicaA as unknown as { renewHold(id: string, active: unknown): Promise<void> }).renewHold(chat3.id, crashedOffline);
       pilot.finish(reqCrashOffline);
 
-      // 7c. Lost control ack while remote lease is still fresh must NOT cancel locally (returns retryable 503),
-      // while a single transient lost ack retries once and succeeds.
+      // 7c. Lost control ack while remote lease is still fresh must NOT cancel locally (returns retryable 503):
+      // stop uses a single long-wait request without retrying, while non-stop controls (e.g. approve) retry once.
       const chat4 = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
       await replicaA.start(chat4.id, { requestId: 'req-live-lost-ack', text: 'Turn with transient/persistent lost ack' }, runtimeFor('sess-a'));
       const reqLiveLostAck = pilotInputRequestId(chat4.id, 'req-live-lost-ack');
       await until(() => pilot.inputs.has(reqLiveLostAck), 'Lost-ack test turn running on Replica A');
 
-      const ownerClusterB = (replicaB as unknown as { cluster: { requestChatControl: (chatId: string, cmd: unknown) => Promise<unknown> } }).cluster;
+      const ownerClusterB = (replicaB as unknown as {
+        cluster: { requestChatControl: (chatId: string, cmd: unknown, timeoutMs?: number) => Promise<unknown> };
+      }).cluster;
       const realRequestControl = ownerClusterB.requestChatControl.bind(ownerClusterB);
 
-      // Persistent lost ack (both attempts return null) while Replica A's lease heartbeat is fresh -> 503 TURN_CONTROL_UNAVAILABLE, chat stays running.
-      ownerClusterB.requestChatControl = async () => null;
+      // Persistent lost ack on stop while Replica A's lease heartbeat is fresh -> single attempt, 503 TURN_CONTROL_UNAVAILABLE, chat stays running.
+      let stopAttempts = 0;
+      ownerClusterB.requestChatControl = async () => {
+        stopAttempts += 1;
+        return null;
+      };
       await assert.rejects(
         replicaB.stop(chat4.id, undefined, 'cancelled', { userCancelled: true }),
         (err: unknown) => err instanceof CloudTurnError && err.status === 503 && err.code === 'TURN_CONTROL_UNAVAILABLE',
       );
+      assert.equal(stopAttempts, 1, 'stop sends a single long-wait control request without retrying');
       const stillRunning = await replicaB.get(chat4.id);
       assert.equal(stillRunning.state, 'running', 'conversation must not be marked cancelled locally while remote turn still holds lease');
       assert.notEqual(stillRunning.remote?.activeInput?.stopRequested, true);
       assert.equal(pilot.inputs.get(reqLiveLostAck)?.state, 'processing');
       assert.equal(replicaA.active.has(chat4.id), true);
 
-      // Single transient lost ack (first attempt null, retry reaches Replica A) -> retry succeeds and stops Pilot cleanly.
-      let stopAttempts = 0;
-      ownerClusterB.requestChatControl = async (targetChatId, cmd) => {
-        stopAttempts += 1;
-        if (stopAttempts === 1) return null;
-        return realRequestControl(targetChatId, cmd);
+      // Single transient lost ack on a non-stop control (approve) retries once and succeeds.
+      const activeA4 = replicaA.active.get(chat4.id)!;
+      const approval4 = (replicaA as any).requestApproval(
+        activeA4,
+        'command',
+        'Verify retry on non-stop control',
+        'echo ok',
+      ) as Promise<{ accepted: boolean; reason: string }>;
+      await until(async () => ((await replicaB.get(chat4.id)).approvals?.length ?? 0) === 1, 'Approval visible on Replica B');
+      const approval4Id = (await replicaB.get(chat4.id)).approvals[0].id;
+      let approveAttempts = 0;
+      ownerClusterB.requestChatControl = async (targetChatId, cmd, timeoutMs) => {
+        approveAttempts += 1;
+        if (approveAttempts === 1) return null;
+        return realRequestControl(targetChatId, cmd, timeoutMs);
       };
       try {
-        const retriedStop = await replicaB.stop(chat4.id, undefined, 'cancelled', { userCancelled: true });
-        assert.equal(stopAttempts, 2, 'retried requestChatControl once after lost ack');
-        assert.equal(retriedStop.state, 'cancelled');
-        assert.equal(pilot.inputs.get(reqLiveLostAck)?.state, 'cancelled');
-        await until(() => !replicaA.active.has(chat4.id), 'Replica A active turn ended after retried stop');
+        const retriedApprove = await replicaB.answer(chat4.id, approval4Id, true);
+        assert.equal(approveAttempts, 2, 'retried non-stop requestChatControl once after lost ack');
+        assert.deepEqual(await approval4, { accepted: true });
+        assert.equal(retriedApprove.state, 'running');
       } finally {
         ownerClusterB.requestChatControl = realRequestControl;
       }
+
+      const stoppedChat4 = await replicaB.stop(chat4.id, undefined, 'cancelled', { userCancelled: true });
+      assert.equal(stoppedChat4.state, 'cancelled');
+      assert.equal(pilot.inputs.get(reqLiveLostAck)?.state, 'cancelled');
+      await until(() => !replicaA.active.has(chat4.id), 'Replica A active turn ended after subsequent stop');
     });
   })));
 
@@ -2711,3 +2750,283 @@ test('OPEND-6456: cloud steer rejects before appending a follow-up when Pilot ha
     );
   });
 }));
+
+test('OPEND-6617 A: cross-replica Stop waits past 5s for slow Pilot cancel + terminal state within pilotStopConfirmMs instead of returning 503', () =>
+  fixture(async storeA => fixture(async storeB => {
+    const pilot = new FakePilot();
+    pilot.cancelDelayMs = 6_000;
+    pilot.cancelTerminalDelayMs = 3_000;
+    await withTwoCloudPods(storeA, storeB, pilot, async ({ replicaA, replicaB, turns, runtimeFor }) => {
+      const chat = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
+      await replicaA.start(chat.id, { requestId: 'req-1', text: 'Build a platformer' }, runtimeFor('sess-a'));
+      const req1 = pilotInputRequestId(chat.id, 'req-1');
+      await until(() => pilot.inputs.has(req1), 'Turn 1 running on Replica A');
+
+      const startedAt = Date.now();
+      const stopped = await replicaB.stop(chat.id, undefined, 'cancelled', { userCancelled: true });
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(stopped.state, 'cancelled');
+      assert.equal(stopped.remote?.activeInput, undefined, 'Pilot confirmation clears activeInput');
+      assert.equal(pilot.inputs.get(req1)?.state, 'cancelled');
+      assert.equal(pilot.cancels, 1);
+      assert.ok(elapsedMs >= 8_500 && elapsedMs < 15_000, `expected 9s slow stop to succeed within budget, got ${elapsedMs}ms`);
+      assert.equal(replicaA.active.has(chat.id), false);
+      assert.equal(turns.holds.has(chat.id), false);
+    }, { pilotStopConfirmMs: PILOT_STOP_CONFIRM_MS });
+  })));
+
+test('OPEND-6617 B: cross-replica Stop returns cancelled with activeInput kept when Pilot accepts cancel but never reports terminal state', () =>
+  fixture(async storeA => fixture(async storeB => {
+    const pilot = new FakePilot();
+    pilot.obeysCancel = false;
+    const confirmMs = 120;
+    await withTwoCloudPods(storeA, storeB, pilot, async ({ replicaA, replicaB, turns, runtimeFor }) => {
+      const chat = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
+      await replicaA.start(chat.id, { requestId: 'req-1', text: 'Build a shooter' }, runtimeFor('sess-a'));
+      const req1 = pilotInputRequestId(chat.id, 'req-1');
+      await until(() => pilot.inputs.has(req1), 'Turn 1 running on Replica A');
+
+      const ownerClusterB = (replicaB as any).cluster;
+      const realRequestControl = ownerClusterB.requestChatControl.bind(ownerClusterB);
+      const calls: Array<{ kind: string; timeoutMs?: number }> = [];
+      ownerClusterB.requestChatControl = (chatId: string, cmd: { kind: string }, timeoutMs?: number) => {
+        calls.push({ kind: cmd.kind, timeoutMs });
+        return realRequestControl(chatId, cmd, timeoutMs);
+      };
+
+      const startedAt = Date.now();
+      const stopped = await replicaB.stop(chat.id, undefined, 'cancelled', { userCancelled: true });
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(stopped.state, 'cancelled');
+      assert.equal(stopped.remote?.activeInput?.requestId, req1);
+      assert.equal(stopped.remote?.activeInput?.stopRequested, true);
+      assert.equal(pilot.cancels, 1);
+      assert.deepEqual(calls, [{ kind: 'stop', timeoutMs: confirmMs + CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS }]);
+      assert.ok(PILOT_STOP_CONFIRM_MS + CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS <= 15_000);
+      assert.ok(elapsedMs < 15_000, `expected stop to return promptly after confirm window, got ${elapsedMs}ms`);
+      assert.equal(replicaA.active.has(chat.id), false);
+      assert.equal(turns.holds.has(chat.id), false);
+    }, { pilotStopConfirmMs: confirmMs });
+  })));
+
+test('OPEND-6617 C: cross-replica Stop returns 503 TURN_CONTROL_UNAVAILABLE once the long timeout expires when holder never acks', () =>
+  fixture(async storeA => fixture(async storeB => {
+    const pilot = new FakePilot();
+    const confirmMs = 60;
+    await withTwoCloudPods(storeA, storeB, pilot, async ({ replicaA, replicaB, runtimeFor }) => {
+      const chat = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
+      await replicaA.start(chat.id, { requestId: 'req-1', text: 'Build a puzzle' }, runtimeFor('sess-a'));
+      const req1 = pilotInputRequestId(chat.id, 'req-1');
+      await until(() => pilot.inputs.has(req1), 'Turn 1 running on Replica A');
+
+      // Detach Replica A's control handler while keeping its hold fresh so it never receives/acks stop.
+      const activeA = replicaA.active.get(chat.id)!;
+      await activeA.releaseControl?.();
+      activeA.releaseControl = undefined;
+
+      const ownerClusterB = (replicaB as any).cluster;
+      const realRequestControl = ownerClusterB.requestChatControl.bind(ownerClusterB);
+      const calls: Array<{ kind: string; timeoutMs?: number }> = [];
+      ownerClusterB.requestChatControl = (chatId: string, cmd: { kind: string }, timeoutMs?: number) => {
+        calls.push({ kind: cmd.kind, timeoutMs });
+        return realRequestControl(chatId, cmd, timeoutMs);
+      };
+
+      const expectedTimeoutMs = confirmMs + CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS;
+      const startedAt = Date.now();
+      await assert.rejects(
+        () => replicaB.stop(chat.id, undefined, 'cancelled', { userCancelled: true }),
+        (err: unknown) => err instanceof CloudTurnError && err.status === 503 && err.code === 'TURN_CONTROL_UNAVAILABLE',
+      );
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.deepEqual(calls, [{ kind: 'stop', timeoutMs: expectedTimeoutMs }], 'only one long-wait stop control request is sent');
+      assert.ok(elapsedMs >= expectedTimeoutMs - 100 && elapsedMs < 15_000, `expected timeout ~${expectedTimeoutMs}ms, got ${elapsedMs}ms`);
+      const stillRunning = await replicaB.get(chat.id);
+      assert.equal(stillRunning.state, 'running');
+      assert.notEqual(stillRunning.remote?.activeInput?.stopRequested, true);
+      assert.equal(pilot.inputs.get(req1)?.state, 'processing');
+      assert.equal(replicaA.active.has(chat.id), true);
+    }, { pilotStopConfirmMs: confirmMs });
+  })));
+
+test('OPEND-6617 D: approve and remove keep the default 2.5s timeout and 2 attempts while stop uses the longer single-attempt timeout', () =>
+  fixture(async storeA => fixture(async storeB => {
+    const pilot = new FakePilot();
+    await withTwoCloudPods(storeA, storeB, pilot, async ({ replicaA, replicaB, runtimeFor }) => {
+      assert.equal(DEFAULT_CLUSTER_CONTROL_TIMEOUT_MS, 2_500);
+      const chat = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
+      await replicaA.start(chat.id, { requestId: 'req-1', text: 'Build a racer' }, runtimeFor('sess-a'));
+      const req1 = pilotInputRequestId(chat.id, 'req-1');
+      await until(() => pilot.inputs.has(req1), 'Turn 1 running on Replica A');
+
+      const activeA = replicaA.active.get(chat.id)!;
+      const pendingApproval = (replicaA as any).requestApproval(activeA, 'command', 'Run check', 'npm test');
+      await until(async () => ((await replicaB.get(chat.id)).approvals?.length ?? 0) === 1, 'Approval visible on Replica B');
+      const approvalId = (await replicaB.get(chat.id)).approvals[0].id;
+
+      const ownerClusterB = (replicaB as any).cluster;
+      const realRequestControl = ownerClusterB.requestChatControl.bind(ownerClusterB);
+      const calls: Array<{ kind: string; timeoutMs?: number }> = [];
+      ownerClusterB.requestChatControl = async (_chatId: string, cmd: { kind: string }, timeoutMs?: number) => {
+        calls.push({ kind: cmd.kind, timeoutMs });
+        return null;
+      };
+      try {
+        await assert.rejects(
+          () => replicaB.answer(chat.id, approvalId, true),
+          (err: unknown) => err instanceof CloudTurnError && err.status === 503 && err.code === 'TURN_CONTROL_UNAVAILABLE',
+        );
+        assert.deepEqual(calls, [
+          { kind: 'approve', timeoutMs: undefined },
+          { kind: 'approve', timeoutMs: undefined },
+        ]);
+
+        calls.length = 0;
+        await assert.rejects(
+          () => replicaB.remove(chat.id, runtimeFor('sess-b').pilotAccess),
+          (err: unknown) => err instanceof CloudTurnError && err.status === 503 && err.code === 'TURN_CONTROL_UNAVAILABLE',
+        );
+        assert.deepEqual(calls, [
+          { kind: 'remove', timeoutMs: undefined },
+          { kind: 'remove', timeoutMs: undefined },
+        ]);
+
+        calls.length = 0;
+        await assert.rejects(
+          () => replicaB.stop(chat.id, undefined, 'cancelled', { userCancelled: true }),
+          (err: unknown) => err instanceof CloudTurnError && err.status === 503 && err.code === 'TURN_CONTROL_UNAVAILABLE',
+        );
+        assert.deepEqual(calls, [
+          { kind: 'stop', timeoutMs: PILOT_STOP_CONFIRM_MS + CLUSTER_STOP_CONTROL_TIMEOUT_BUFFER_MS },
+        ]);
+      } finally {
+        ownerClusterB.requestChatControl = realRequestControl;
+      }
+
+      await replicaB.stop(chat.id, undefined, 'cancelled', { userCancelled: true });
+      await pendingApproval;
+    }, { pilotStopConfirmMs: PILOT_STOP_CONFIRM_MS });
+  })));
+
+test('OPEND-6617 E: cross-replica steer rejects with previousTurnRunning without appending a user message or leaking hold when Pilot does not confirm cancel', () =>
+  fixture(async storeA => fixture(async storeB => {
+    const pilot = new FakePilot();
+    pilot.obeysCancel = false;
+    await withTwoCloudPods(storeA, storeB, pilot, async ({ replicaA, replicaB, clusterA, turns, runtimeFor }) => {
+      const chat = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
+      await replicaA.start(chat.id, { requestId: 'req-1', text: 'Make a dog battle game' }, runtimeFor('sess-a'));
+      const req1 = pilotInputRequestId(chat.id, 'req-1');
+      await until(() => pilot.inputs.has(req1), 'Turn 1 running on Replica A');
+
+      await assert.rejects(
+        () => replicaB.start(chat.id, { requestId: 'req-2', text: 'Switch to a racing game', followUpBehavior: 'steer' }, runtimeFor('sess-b')),
+        { message: PILOT_MESSAGES.previousTurnRunning },
+      );
+
+      const saved = await replicaB.get(chat.id);
+      assert.equal(saved.state, 'cancelled');
+      assert.deepEqual(
+        saved.messages.filter(msg => msg.role === 'user').map(msg => msg.text),
+        ['Make a dog battle game'],
+      );
+      assert.equal(saved.remote?.activeInput?.requestId, req1);
+      assert.equal(saved.remote?.activeInput?.stopRequested, true);
+      assert.deepEqual(pilot.sent, [req1], 'no follow-up turn was sent to Pilot');
+      assert.equal(replicaA.active.has(chat.id), false);
+      assert.equal(replicaB.active.has(chat.id), false);
+      assert.equal(turns.holds.has(chat.id), false, 'hold is released after rejecting cross-replica steer');
+      assert.equal((replicaB as any).preparingHoldTokens.has(chat.id), false);
+      assert.equal(
+        await clusterA.forOwner(CLUSTER_TEST_OWNER).requestChatControl(chat.id, { kind: 'stop' }, 40),
+        null,
+        'control subscription on Replica B is released after rejecting cross-replica steer',
+      );
+
+      // Once Pilot confirms stopping Turn 1, a follow-up send starts normally.
+      pilot.obeysCancel = true;
+      pilot.finish(req1, 'cancelled', 'aborted');
+      await replicaB.start(chat.id, { requestId: 'req-3', text: 'Switch to a racing game' }, runtimeFor('sess-b'));
+      const req3 = pilotInputRequestId(chat.id, 'req-3');
+      await until(() => pilot.inputs.has(req3), 'Turn 3 accepted after Turn 1 settled');
+      pilot.emit(reply('1', 'Racing game ready.'));
+      pilot.finish(req3, 'completed');
+      const done = await replicaB.waitForChat(chat.id);
+      assert.equal(done.state, 'idle');
+      assert.deepEqual(
+        done.messages.filter(msg => msg.role === 'user').map(msg => msg.text),
+        ['Make a dog battle game', 'Switch to a racing game'],
+      );
+    }, { pilotStopConfirmMs: 60 });
+  })));
+
+test('OPEND-6617 F: cross-replica steer starts the new turn normally when Pilot confirms cancel', () =>
+  fixture(async storeA => fixture(async storeB => {
+    const pilot = new FakePilot();
+    await withTwoCloudPods(storeA, storeB, pilot, async ({ replicaA, replicaB, runtimeFor }) => {
+      const chat = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
+      await replicaA.start(chat.id, { requestId: 'req-1', text: 'Make a dog battle game' }, runtimeFor('sess-a'));
+      const req1 = pilotInputRequestId(chat.id, 'req-1');
+      await until(() => pilot.inputs.has(req1), 'Turn 1 running on Replica A');
+
+      await replicaB.start(chat.id, { requestId: 'req-2', text: 'Switch to a puzzle game', followUpBehavior: 'steer' }, runtimeFor('sess-b'));
+      const req2 = pilotInputRequestId(chat.id, 'req-2');
+      await until(() => pilot.inputs.has(req2), 'Turn 2 running on Replica B');
+      assert.equal(pilot.inputs.get(req1)?.state, 'cancelled');
+      assert.equal(replicaA.active.has(chat.id), false);
+      assert.equal(replicaB.active.has(chat.id), true);
+
+      pilot.emit(reply('1', 'Puzzle game ready.'));
+      pilot.finish(req2, 'completed');
+      const done = await replicaB.waitForChat(chat.id);
+      assert.equal(done.state, 'idle');
+      assert.equal(done.remote?.activeInput, undefined);
+      assert.deepEqual(
+        done.messages.filter(msg => msg.role === 'user').map(msg => msg.text),
+        ['Make a dog battle game', 'Switch to a puzzle game'],
+      );
+    }, { pilotStopConfirmMs: 60 });
+  })));
+
+test('OPEND-6617 G: cross-replica steer when the holder is gone (no ack and no remote hold) still settles the earlier input via run.ts', () =>
+  fixture(async storeA => fixture(async storeB => {
+    const pilot = new FakePilot();
+    await withTwoCloudPods(storeA, storeB, pilot, async ({ replicaA, replicaB, turns, runtimeFor }) => {
+      const chat = await replicaA.create({ engine: 'codex', permissionMode: 'on-request' });
+      await replicaA.start(chat.id, { requestId: 'req-1', text: 'Turn before holder vanished' }, runtimeFor('sess-a'));
+      const req1 = pilotInputRequestId(chat.id, 'req-1');
+      await until(() => pilot.inputs.has(req1), 'Turn 1 running on Replica A');
+
+      const crashedActive = replicaA.active.get(chat.id)!;
+      await crashedActive.releaseControl?.();
+      crashedActive.releaseControl = undefined;
+
+      // Holder still holds the lease at initial hold check, then vanishes before control ack returns.
+      const ownerClusterB = (replicaB as any).cluster;
+      const realRequestControl = ownerClusterB.requestChatControl.bind(ownerClusterB);
+      ownerClusterB.requestChatControl = async () => {
+        const currentHold = turns.holds.get(chat.id);
+        if (currentHold) {
+          turns.holds.set(chat.id, { holder: currentHold.holder, heartbeatAt: Date.now() - PILOT_TURN_HOLD_TTL_MS - 1 });
+        }
+        return null;
+      };
+      try {
+        await replicaB.start(chat.id, { requestId: 'req-2', text: 'Continue after holder gone', followUpBehavior: 'steer' }, runtimeFor('sess-b'));
+      } finally {
+        ownerClusterB.requestChatControl = realRequestControl;
+      }
+
+      const req2 = pilotInputRequestId(chat.id, 'req-2');
+      await until(() => pilot.inputs.has(req2), 'run.ts settled Turn 1 and started Turn 2 on Replica B');
+      assert.equal(pilot.inputs.get(req1)?.state, 'cancelled');
+      pilot.emit(reply('1', 'Recovered cleanly.'));
+      pilot.finish(req2, 'completed');
+      const done = await replicaB.waitForChat(chat.id);
+      assert.equal(done.state, 'idle');
+      assert.equal(done.remote?.activeInput, undefined);
+      await (replicaA as unknown as { renewHold(id: string, active: unknown): Promise<void> }).renewHold(chat.id, crashedActive);
+    }, { pilotStopConfirmMs: 60 });
+  })));
