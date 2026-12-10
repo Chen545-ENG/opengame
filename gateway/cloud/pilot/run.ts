@@ -32,7 +32,13 @@ import type { PilotTurnClaims, PilotTurnTokens } from '../../../src/auth/pilot-t
 import { projectMountPath } from '../../../shared/agent-projects.ts';
 import type { AttachmentTarget, PilotHandover } from './attachments.ts';
 import type { PilotSendInputOptions } from './client.ts';
-import { createPilotEventTranslator, pilotMessageId, type PilotEventSink, type PilotTranslatorResume } from './events.ts';
+import {
+  createPilotEventTranslator,
+  pilotMessageId,
+  type PilotEventSink,
+  type PilotTranslatorContext,
+  type PilotTranslatorResume,
+} from './events.ts';
 import { ATTACHMENT_MESSAGES } from '../shelf/attachments.ts';
 import { CloudTurnError } from './models.ts';
 import {
@@ -145,6 +151,12 @@ export type PilotTurnDeps = {
   signal: AbortSignal;
   /** Receives the turn's progress as conversation run events; without it progress is not shown. */
   onEvent?: PilotEventSink;
+  /** Receives structured live media job creation, progress, and completion updates from Pilot. */
+  onMediaJobs?: PilotTranslatorContext['onMediaJobs'];
+  /** Resolves the active game ID dynamically when a turn creates a game mid-turn. */
+  getGameId?: () => string | undefined;
+  /** Called as soon as a bound game is loaded for the turn so Studio can open its waiting stage immediately. */
+  onGameBound?: (gameId: string, game: PilotGame) => Promise<void> | void;
   /**
    * The turn's attachments, checked when the turn started (OPEND-6095): copies them into a project mounted into the
    * session and returns the attachment list and the images to show the model.
@@ -500,6 +512,8 @@ export async function followPilotTurn(input: {
   requestId: string;
   after: string | null | undefined;
   onEvent?: PilotEventSink;
+  onMediaJobs?: PilotTranslatorContext['onMediaJobs'];
+  getGameId?: () => string | undefined;
   /** Continues a turn whose earlier events are already shown. */
   resume?: PilotTranslatorResume;
   /** The game the turn works on. */
@@ -518,7 +532,11 @@ export async function followPilotTurn(input: {
 }): Promise<{ final: FinalInput; cursor: string | null }> {
   const { client, sessionId, requestId, signal } = input;
   const translator = input.onEvent && input.after !== undefined
-    ? createPilotEventTranslator(input.onEvent, requestId, input.resume, { gameId: input.gameId })
+    ? createPilotEventTranslator(input.onEvent, requestId, input.resume, {
+        gameId: input.gameId,
+        ...(input.getGameId ? { getGameId: input.getGameId } : {}),
+        ...(input.onMediaJobs ? { onMediaJobs: input.onMediaJobs } : {}),
+      })
     : null;
   let cursor = input.after ?? null;
   const shown = (eventCursor: string) => {
@@ -701,6 +719,8 @@ async function followToEnd(input: {
       requestId: record.requestId,
       after: input.after,
       onEvent: deps.onEvent,
+      ...(deps.onMediaJobs ? { onMediaJobs: deps.onMediaJobs } : {}),
+      ...(deps.getGameId ? { getGameId: deps.getGameId } : {}),
       resume: input.resume,
       ...(input.game ? { gameId: input.game.gameId } : {}),
       onProgress: (cursor, replies) => {
@@ -1010,6 +1030,7 @@ export async function runPilotTurn(
         checkStopped();
         return { state: 'failed', error: PILOT_MESSAGES.gameNotFound };
       }
+      await deps.onGameBound?.(session.game.gameId, game);
     }
 
     // Hints carried on conversation artifacts or user message attachments (e.g. Design Studio scenario and title).
