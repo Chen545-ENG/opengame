@@ -3,6 +3,7 @@ import { act, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { EmbeddedLoginModal } from './EmbeddedLoginModal';
+import type { UseMotionGoogleOneTapOptions } from './googleOneTap';
 import { armGuestStudioAutoSubmit, clearAuthPendingDraft, hasPendingGuestStudioAutoSubmit, readAuthPendingDraft, saveAuthPendingDraft } from './authRecoveryStore';
 
 const confirmed = vi.hoisted(() => vi.fn(async () => ({ state: 'signed-in' })));
@@ -11,7 +12,8 @@ vi.mock('./AccountSettings', () => ({
   useAccountSummary: () => ({ account: { state: 'signed-out' }, error: false }),
   buildLoginUrl: () => '/auth/login?returnTo=%2Fexplore',
 }));
-vi.mock('./googleOneTap', () => ({ MotionGoogleOneTap: () => null }));
+const google = vi.hoisted(() => vi.fn());
+vi.mock('./googleOneTap', () => ({ MotionGoogleOneTap: (props: UseMotionGoogleOneTapOptions) => { google(props); return null; } }));
 
 let host: HTMLElement;
 let root: Root;
@@ -30,20 +32,28 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', fetcher);
   confirmed.mockClear();
+  google.mockClear();
 });
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   clearAuthPendingDraft();
 });
 
 async function render(props: Partial<ComponentProps<typeof EmbeddedLoginModal>> = {}) {
   await act(async () => root.render(<EmbeddedLoginModal open mode="guest" hookId="header_signin" onClose={() => {}} {...props} />));
 }
-async function fill(name: string, value: string) {
+async function fill(name: 'email' | 'password' | 'otp' | 'name', value: string) {
   await act(async () => {
-    const input = host.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+    const selector = {
+      email: 'input[autocomplete="email"]',
+      password: 'input[autocomplete="current-password"], input[autocomplete="new-password"]',
+      otp: 'input[autocomplete="one-time-code"]',
+      name: 'input[autocomplete="nickname"]',
+    }[name];
+    const input = host.querySelector<HTMLInputElement>(selector)!;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
@@ -59,8 +69,8 @@ it('confirms the server session, restores the draft, and never invokes a saved s
   armGuestStudioAutoSubmit('image/fixture');
   await render({ onCompleted, onAuthSuccess, onBeforeAuthRedirect, pendingRedirectDraft: { action: 'create_game', instruction: 'Draft game' } });
   expect(hasPendingGuestStudioAutoSubmit('image/fixture')).toBe(false);
-  expect(host.textContent).toContain('GitHub · Opens provider page');
-  expect(host.textContent).toContain('Apple · Opens provider page');
+  expect(host.textContent).toContain('GitHub (opens hosted sign-in)');
+  expect(host.textContent).toContain('Apple (opens hosted sign-in)');
   await fill('email', 'fixture@example.test');
   await submit();
   await fill('password', 'fixture-password');
@@ -131,6 +141,7 @@ it('preserves an unrelated authoring draft over a hosted game interaction withou
 });
 
 it('keeps the modal open for an invalid code, supports registration and displays rate limits', async () => {
+  vi.useFakeTimers();
   let attempts = 0;
   fetcher.mockImplementation(async (url: string) => {
     if (url.endsWith('/begin')) return Response.json(defaultBegin);
@@ -145,8 +156,13 @@ it('keeps the modal open for an invalid code, supports registration and displays
   await render({ onCompleted });
   await fill('email', 'fixture@example.test');
   await submit();
-  await act(async () => { [...host.querySelectorAll('button')].find(button => button.textContent === 'Resend code')!.click(); });
-  expect(host.textContent).toContain('Please wait before requesting another code.');
+  const resend = () => [...host.querySelectorAll('button')].find(button => button.textContent?.startsWith('Resend'))!;
+  expect(resend().disabled).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+  expect(resend().disabled).toBe(false);
+  await act(async () => { resend().click(); });
+  expect(host.textContent).toContain('Too many requests. Please wait and try again.');
+  expect(resend().disabled).toBe(true);
   await fill('otp', '000000');
   await submit();
   expect(host.textContent).toContain('Incorrect verification code.');
@@ -178,4 +194,21 @@ it('does not begin a closed controlled modal, and cancels the attempt when open 
   await render({ open: false });
   expect(fetcher.mock.calls.some(([url]) => url === '/auth/embedded/cancel')).toBe(true);
   expect(host.querySelector('dialog')).toBeNull();
+});
+
+it('retains the hosted Google button until the explicit provider is ready and restores it after an error', async () => {
+  vi.stubGlobal('IdentityCredential', class {});
+  fetcher.mockImplementation(async (url: string) => url.endsWith('/begin')
+    ? Response.json({ ...defaultBegin, providers: ['email', 'google'] })
+    : new Response(null, { status: 204 }));
+  await render();
+  const fallback = () => host.querySelector('[data-auth-provider="google"]');
+  expect(fallback()).not.toBeNull();
+  const props = google.mock.lastCall![0] as UseMotionGoogleOneTapOptions;
+  expect(props.explicitButton).toBe(host.querySelector('.om-embedded-auth-google'));
+  await act(async () => { props.onButtonReady?.(); });
+  expect(fallback()).toBeNull();
+  await act(async () => { props.onError?.('Provider unavailable'); });
+  expect(fallback()).not.toBeNull();
+  expect(host.querySelector('.om-embedded-auth-google')).toBeNull();
 });
