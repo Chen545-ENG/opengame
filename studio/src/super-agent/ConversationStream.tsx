@@ -412,6 +412,7 @@ export function ConversationStream({
   loadFailed,
   sending,
   stopping = false,
+  modelSwitching = false,
   sidebarOpen,
   viewerOpen,
   activeViewerArtifactId = null,
@@ -504,6 +505,7 @@ export function ConversationStream({
   loadFailed: boolean;
   sending: boolean;
   stopping?: boolean;
+  modelSwitching?: boolean;
   sidebarOpen: boolean;
   viewerOpen: boolean;
   activeViewerArtifactId?: string | null;
@@ -2715,10 +2717,9 @@ export function ConversationStream({
             <>
               <AgentModelPicker
                 open={headerModelMenuOpen}
-                modelLocked={activeRuntime?.id === PILOT_RUNTIME_ID && Boolean(chat?.threadId)}
                 onOpenChange={setHeaderModelMenuOpen}
                 side="bottom"
-                disabled={busy || sending}
+                disabled={sending || modelSwitching || (activeRuntime?.id !== PILOT_RUNTIME_ID && busy)}
                 selection={selection}
                 activeAgent={activeAgent}
                 activeRuntime={activeRuntime}
@@ -3732,7 +3733,7 @@ export function ConversationStream({
                 <AgentModelPicker
                   open={modelMenuOpen}
                   onOpenChange={setModelMenuOpen}
-                  disabled={busy || sending}
+                  disabled={sending || modelSwitching || (activeRuntime?.id !== PILOT_RUNTIME_ID && busy)}
                   selection={selection}
                   activeAgent={activeAgent}
                   activeRuntime={activeRuntime}
@@ -3748,7 +3749,6 @@ export function ConversationStream({
                   onChangeSelection={onChangeSelection}
                   onOpenRuntimeSettings={onOpenRuntimeSettings}
                   onOpenAgentSettings={onOpenAgentSettings}
-                  modelLocked={activeRuntime?.id === PILOT_RUNTIME_ID && Boolean(chat?.threadId)}
                   mediaToolsExpected={!codingConversation}
                 />
               )}
@@ -3762,7 +3762,7 @@ export function ConversationStream({
                   <AgentModelPicker
                     open={modelMenuOpen}
                     onOpenChange={setModelMenuOpen}
-                    disabled={busy || sending}
+                    disabled={sending || modelSwitching || (activeRuntime?.id !== PILOT_RUNTIME_ID && busy)}
                     selection={selection}
                     activeAgent={activeAgent}
                     activeRuntime={activeRuntime}
@@ -3778,7 +3778,6 @@ export function ConversationStream({
                     onChangeSelection={onChangeSelection}
                     onOpenRuntimeSettings={onOpenRuntimeSettings}
                     onOpenAgentSettings={onOpenAgentSettings}
-                    modelLocked={activeRuntime?.id === PILOT_RUNTIME_ID && Boolean(chat?.threadId)}
                     mediaToolsExpected={!codingConversation}
                   />
                 </span>
