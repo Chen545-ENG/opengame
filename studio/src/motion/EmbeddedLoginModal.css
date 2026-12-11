@@ -8,6 +8,8 @@
   padding: var(--motion-space-16);
   border-radius: var(--motion-space-20);
   border: 1px solid var(--motion-border-subtle);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   overflow: auto;
   box-sizing: border-box;
 }
