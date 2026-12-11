@@ -72,9 +72,12 @@ it('confirms the server session, restores the draft, and never invokes a saved s
   for (const provider of ['GitHub', 'Apple']) {
     const button = host.querySelector(`[data-auth-provider="${provider.toLowerCase()}"]`);
     expect(button?.textContent).toBe(`Continue with ${provider}`);
-    expect(button?.getAttribute('aria-description')).toContain('opens hosted sign-in');
+    const describedById = button?.getAttribute('aria-describedby');
+    const description = (describedById ? host.querySelector(`#${CSS.escape(describedById)}`)?.textContent : null)
+      ?? button?.getAttribute('aria-description');
+    expect(description).toContain('opens hosted sign-in');
   }
-  expect(host.textContent).toContain("After signing in you'll return to the page you came from.");
+  expect(host.textContent).not.toContain("After signing in you'll return to the page you came from.");
   await fill('email', 'fixture@example.test');
   await submit();
   await fill('password', 'fixture-password');
@@ -266,7 +269,10 @@ it('orders only configured providers as on hosted login and preserves Google hos
     const providers = [...host.querySelectorAll<HTMLButtonElement>('[data-auth-provider]')];
     expect(providers.map(button => button.dataset.authProvider)).toEqual(['google', 'github']);
     expect(providers[0].textContent).toBe('Continue with Google');
-    expect(providers[0].getAttribute('aria-description')).toContain('opens hosted sign-in');
+    const describedById = providers[0].getAttribute('aria-describedby');
+    const description = (describedById ? host.querySelector(`#${CSS.escape(describedById)}`)?.textContent : null)
+      ?? providers[0].getAttribute('aria-description');
+    expect(description).toContain('opens hosted sign-in');
     await act(async () => { providers[0].click(); });
     expect(assign).toHaveBeenCalledOnce();
   } finally {

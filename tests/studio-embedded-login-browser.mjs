@@ -143,22 +143,20 @@ test('Embedded email sign-in and registration preserve the document and drafts; 
         const wide = viewport.width >= 960;
         const showcase = modal.locator('.om-embedded-auth-showcase');
         assert.equal(await showcase.count(), wide ? 1 : 0, 'showcase only mounts on wide screens');
+        assert.equal(await modal.getByText("After signing in you'll return to the page you came from.").count(), 0, 'return notice banner is hidden in embedded modal');
+        const closeBox = await modal.locator('.om-embedded-auth-close').boundingBox();
+        assert.ok(closeBox && closeBox.x + closeBox.width >= geometry.x + geometry.width - 40 && closeBox.y <= geometry.y + 40, 'close button sits in the top-right corner of the modal');
         if (wide) {
-          await showcase.getByRole('heading', { name: 'Sign in to build games' }).waitFor();
+          await showcase.getByRole('heading', { name: 'OpenDesign' }).waitFor();
+          assert.equal(await showcase.locator('button[aria-pressed]').count(), 0, 'OpenGame showcase is a static single-screen collage without carousel controls');
           const art = await showcase.boundingBox();
+          const formBox = await modal.locator('.om-embedded-auth-form-pane').boundingBox();
           assert.ok(art.width > 400 && art.height > 500, 'showcase reserves a full-height pane');
+          assert.ok(art && formBox && art.x < formBox.x, 'showcase sits on the left and login actions sit on the right');
           await page.waitForFunction(() => {
             const imgs = [...document.querySelectorAll('.om-embedded-auth-showcase img')];
-            return imgs.length >= 16 && imgs.every(img => img.complete && img.naturalWidth > 0);
+            return imgs.length >= 27 && imgs.every(img => img.complete && img.naturalWidth > 0);
           });
-          if (method === 'github') {
-            await showcase.getByRole('button', { name: 'create it all' }).click();
-            await showcase.getByRole('heading', { name: 'Sign in to create it all' }).waitFor();
-            await showcase.getByRole('button', { name: 'access top AI models' }).click();
-            await showcase.getByRole('heading', { name: 'Sign in to access top AI models' }).waitFor();
-            await showcase.getByRole('button', { name: 'build games' }).click();
-            await showcase.getByRole('heading', { name: 'Sign in to build games' }).waitFor();
-          }
         }
         const overflow = await modal.evaluate(node => {
           const pane = node.querySelector('.om-embedded-auth-form-pane');
@@ -200,7 +198,7 @@ test('Embedded email sign-in and registration preserve the document and drafts; 
 
         if (method === 'github') {
           await page.emulateMedia({ reducedMotion: 'no-preference' });
-          await showcase.getByRole('heading', { name: 'Sign in to create it all' }).waitFor();
+          await showcase.getByRole('heading', { name: 'OpenDesign' }).waitFor();
         }
         if (method === 'github' || method === 'apple' || method === 'google' || method === 'turnstile') {
           const provider = { github: 'GitHub', apple: 'Apple', google: 'Google' }[method];
@@ -216,7 +214,13 @@ test('Embedded email sign-in and registration preserve the document and drafts; 
             await modal.getByRole('button', { name: 'Continue on OpenDesign', exact: true }).click();
           } else {
             const button = modal.getByRole('button', { name: 'Continue with ' + provider, exact: true });
-            assert.match(await button.getAttribute('aria-description'), /opens hosted sign-in/);
+            const description = await button.evaluate(node => {
+              const describedBy = node.getAttribute('aria-describedby');
+              return (describedBy ? document.getElementById(describedBy)?.textContent : null)
+                ?? node.getAttribute('aria-description')
+                ?? '';
+            });
+            assert.match(description, /opens hosted sign-in/);
             await button.click();
           }
           assert.equal(startAttempts, 0);
