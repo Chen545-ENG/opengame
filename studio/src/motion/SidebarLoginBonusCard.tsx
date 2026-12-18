@@ -84,3 +84,41 @@ export function SidebarLoginBonusCard({
     </section>
   );
 }
+
+export function SidebarLoginBonusSlot({
+  visible,
+  trackingPage,
+  openAccount,
+  onPointerEnter,
+}: {
+  visible: boolean;
+  trackingPage: CreativePage;
+  openAccount: () => void;
+  onPointerEnter?: () => void;
+}) {
+  if (!visible) return null;
+  return (
+    <div className="om-app-sidebar-bonus" onPointerEnter={onPointerEnter}>
+      <SidebarLoginBonusCard trackingPage={trackingPage} openAccount={openAccount} />
+    </div>
+  );
+}
+
+export function FloatingLoginBonusOverlay({
+  visible,
+  hasTopBar,
+  trackingPage,
+  openAccount,
+}: {
+  visible: boolean;
+  hasTopBar: boolean;
+  trackingPage: CreativePage;
+  openAccount: () => void;
+}) {
+  if (!visible) return null;
+  return (
+    <div className="om-app-floating-login-bonus" data-has-top-bar={hasTopBar || undefined}>
+      <SidebarLoginBonusCard trackingPage={trackingPage} openAccount={openAccount} />
+    </div>
+  );
+}

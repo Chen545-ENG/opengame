@@ -54,17 +54,10 @@ import { discord, feishu } from './CommunityLink';
 import { GITHUB_REPOSITORY } from './githubRepository';
 import { setObservabilityContext } from '@openmotion/observability/browser';
 import { trackMotion } from './tracking';
-import {
-  captureV2AttributionFromLocation,
-  isTrackingV2Active,
-  clearV2ActivePageContext,
-  onTrackingV2Activated,
-  syncV2ActivePageContext,
-  trackV2PageViewed,
-} from './trackingV2';
+import { captureV2AttributionFromLocation, isTrackingV2Active, clearV2ActivePageContext, onTrackingV2Activated, syncV2ActivePageContext, trackV2PageViewed } from './trackingV2';
 import { WorkspaceUtilityActions } from './ApplicationChrome';
 import { AppCollapsedTopBar, AppSidebar, DesktopWindowControls, type AppNavigationProps } from './AppSidebar';
-import { SidebarLoginBonusCard } from './SidebarLoginBonusCard';
+import { FloatingLoginBonusOverlay } from './SidebarLoginBonusCard';
 import { AgentTasksProvider } from '../super-agent/AgentTasksContext';
 import type { WorkspaceSearchProps } from './WorkspaceSearch';
 import { BlackFridayTopBanner } from './BlackFridayTopBanner';
@@ -1474,17 +1467,7 @@ function WorkspaceFrameInner({ children, waitForSaves, projectId, sessionId, blo
                 />
               )}
               <div className="motion-workspace">
-      {!hostChrome && (showHomeTopNav || narrow || !appSidebarOpen) && (
-        <div
-          className="om-app-floating-login-bonus"
-          data-has-top-bar={(showHomeTopNav || showTopHeader || bfBannerVisible) || undefined}
-        >
-          <SidebarLoginBonusCard
-            trackingPage={navTrackingPage}
-            openAccount={() => openSettings('account')}
-          />
-        </div>
-      )}
+      <FloatingLoginBonusOverlay visible={!hostChrome && (showHomeTopNav || narrow || !appSidebarOpen)} hasTopBar={Boolean(showHomeTopNav || showTopHeader || bfBannerVisible)} trackingPage={navTrackingPage} openAccount={() => openSettings('account')} />
       {isRoutePending && <div className="motion-route-progress" role="progressbar" aria-hidden="true" />}
       <Dialog.Portal>
         <Dialog.Backdrop className="hf-overlay-backdrop motion-sidebar-backdrop" />

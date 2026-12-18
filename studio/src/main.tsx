@@ -22,6 +22,7 @@ import "./motion/theme.css";
 import "./motion/workspace.css";
 import "../../packages/design-system/studio/shell.css";
 import "./motion/application.css";
+import "./motion/loginBonus.css";
 import { MotionAppShell } from "./motion/MotionAppShell";
 import { StudioRouterProvider } from "./router/createAppRouter";
 import { preloadInitialRouteForLocation, resolveInitialI18nNamespaces } from "./router/lazyPages";
