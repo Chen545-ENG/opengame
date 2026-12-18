@@ -57,6 +57,7 @@ import { McpClientAvatar } from './McpClientAvatar';
 import { mcpClients, supportsLocalConnection, type McpClient } from './mcpClients';
 import { PricingEntry } from './PricingEntry';
 import { SidebarUpgradeCard } from './SidebarUpgradeCard';
+import { SidebarLoginBonusCard } from './SidebarLoginBonusCard';
 import type { SoundTabId } from './soundTabs';
 import { SuperAgentNavMenu } from './SuperAgentNavMenu';
 import { useMediaCatalog } from './useMediaCatalog';
@@ -1111,7 +1112,15 @@ export function AppSidebar({
         <FlyoutErrorBoundary key={id}>
           <Suspense fallback={null}>
             {id === 'image'
-              ? <LazyImageMegaMenu catalog={catalog.catalog} destination={destination} onNavigate={selectScene} />
+              ? (
+                <LazyImageMegaMenu
+                  catalog={catalog.catalog}
+                  destination={destination}
+                  onNavigate={selectScene}
+                  trackingPage={trackingPage}
+                  openAccount={() => navigateAndClose(() => openSettings('account'))}
+                />
+              )
               : <LazyVideoMegaMenu catalog={catalog.catalog} destination={destination} onNavigate={selectScene} />}
             <FlyoutReadyFocus hostRef={flyoutRef} keyboardRef={openedByKeyboardRef} />
           </Suspense>
@@ -1906,6 +1915,14 @@ export function AppSidebar({
         />
       </div>
 
+      {!inDrawer && (
+        <div className="om-app-sidebar-bonus" onPointerEnter={() => scheduleCloseFlyout(70)}>
+          <SidebarLoginBonusCard
+            trackingPage={trackingPage}
+            openAccount={() => navigateAndClose(() => openSettings('account'))}
+          />
+        </div>
+      )}
       <div
         className="om-app-sidebar-upgrade"
         data-monetization-safe-zone="sidebar"

@@ -24,7 +24,7 @@ beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(Date.parse('2026-12-15T12:00:00+08:00'));
   vi.mocked(trackMotion).mockClear();
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ state: 'signed-out' })));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ state: 'signed-in', plan: 'free' })));
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -45,6 +45,12 @@ const render = async (node: ReactNode, locale: 'zh-CN' | 'en' = 'zh-CN') => {
     root.render(<I18nProvider initialLocale={locale}>{node}</I18nProvider>);
   });
 };
+
+it('hides the sidebar upgrade card before sign-in so guests see the Login Bonus card instead', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ state: 'signed-out' })));
+  await render(<SidebarUpgradeCard trackingPage="explore" />);
+  expect(container.querySelector('section')).toBeNull();
+});
 
 it('renders Year-End annual-first upgrade card with clear price discount badge, 3 perks, and attributed CTA during campaign window', async () => {
   await render(<SidebarUpgradeCard trackingPage="explore" />);

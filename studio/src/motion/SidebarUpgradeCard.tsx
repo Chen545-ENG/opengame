@@ -107,8 +107,8 @@ export function SidebarUpgradeCard({
   const isGoOrPlusPlan = isGoOrPlusPlanTier(rawPlan);
   const isPaidPlan = isGoOrPlusPlan || isProPlan || isMaxPlan || isUltraPlan;
 
-  // Hide only for annual Ultra (or Ultra when billing cadence is unreported); monthly Ultra still sees the annual-switch offer.
-  const hidden = isUltraPlan && billingInterval !== 'month';
+  // Hide before sign-in (guests see the Login Bonus card instead) and for annual Ultra.
+  const hidden = !signedIn || (isUltraPlan && billingInterval !== 'month');
   const isYearEndActive = campaign;
 
   useEffect(() => {

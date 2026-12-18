@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from 'open-design-ui/button';
 import { creativeStudios, type CreativeStudio, type MediaStudio } from '../../../shared/studio-catalog';
 import { BrandLogo } from '../../../packages/design-system/react/BrandLogo';
@@ -7,8 +8,10 @@ import { brand } from '../../../packages/design-system/index.js';
 import { RemixIcon } from '../icons/RemixIcons';
 import { useCloudFeatureEnabled } from '../utils/cloudFeatures';
 import { isDesktopApp, openExternalUrl } from '../utils/platformHost';
+import { lazyWithChunkReload } from '../utils/chunkReload';
 import { useI18n } from '../i18n/I18n';
 import { DesktopWindowControls, useEffectiveStudioContext, type AppNavigationProps } from './AppSidebar';
+import { useMediaCatalog } from './useMediaCatalog';
 import { useOptionalAgentTasks } from '../super-agent/AgentTasksContext';
 import { ApplicationAccountMenu } from './ApplicationChrome';
 import { BetaBadge } from './BetaBadge';
@@ -46,6 +49,8 @@ const PRIMARY_STUDIOS = ['game', 'motion', 'design'] as const;
 
 /** Remember the last active pill geometry across route remounts so tab switches still glide smoothly. */
 let lastNavIndicator: { left: number; width: number } | null = null;
+
+const LazyTopNavImageMegaMenu = lazyWithChunkReload(() => import('./ImageMegaMenu').then(module => ({ default: module.ImageMegaMenu })));
 
 /**
  * Persistent global horizontal navigation bar across Explore, Studios, media editors, Community, and MCP.
@@ -159,6 +164,41 @@ export function HomeTopNav({
   const indicatorRef = useRef<HTMLSpanElement>(null);
   const positionedRef = useRef(false);
   const [hasIndicator, setHasIndicator] = useState(false);
+  const imageTriggerRef = useRef<HTMLButtonElement>(null);
+  const imageMenuTimerRef = useRef<number | null>(null);
+  const [imageMenuOpen, setImageMenuOpen] = useState(false);
+  const [imageMenuPos, setImageMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const imageCatalog = useMediaCatalog(imageMenuOpen);
+
+  const clearImageMenuTimer = () => {
+    if (imageMenuTimerRef.current !== null) {
+      window.clearTimeout(imageMenuTimerRef.current);
+      imageMenuTimerRef.current = null;
+    }
+  };
+
+  const openImageMenu = () => {
+    clearImageMenuTimer();
+    const rect = imageTriggerRef.current?.getBoundingClientRect();
+    if (rect) {
+      const panelWidth = Math.min(600, window.innerWidth - 24);
+      const centeredLeft = rect.left + rect.width / 2 - panelWidth / 2;
+      const clampedLeft = Math.max(12, Math.min(centeredLeft, window.innerWidth - panelWidth - 12));
+      setImageMenuPos({ left: Math.round(clampedLeft), top: Math.round(rect.bottom + 8) });
+    }
+    setImageMenuOpen(true);
+  };
+
+  const scheduleCloseImageMenu = () => {
+    clearImageMenuTimer();
+    imageMenuTimerRef.current = window.setTimeout(() => {
+      setImageMenuOpen(false);
+      imageMenuTimerRef.current = null;
+    }, 150);
+  };
+
+  useEffect(() => () => clearImageMenuTimer(), []);
+  useEffect(() => { setImageMenuOpen(false); }, [pathname]);
 
   useLayoutEffect(() => {
     const nav = navRef.current;
@@ -257,7 +297,22 @@ export function HomeTopNav({
           </Button>
         ))}
         <span className="om-home-topnav-divider" aria-hidden="true" />
-        <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onImage ? 'page' : undefined} onClick={() => { click('nav_media', 'image'); onNavigate(mediaNavDestination('image', destination)); }}>
+        <Button
+          ref={imageTriggerRef}
+          variant="plain"
+          type="button"
+          className="om-home-topnav-link"
+          aria-current={onImage ? 'page' : undefined}
+          aria-expanded={imageMenuOpen}
+          onPointerEnter={openImageMenu}
+          onPointerLeave={scheduleCloseImageMenu}
+          onClick={() => {
+            clearImageMenuTimer();
+            setImageMenuOpen(false);
+            click('nav_media', 'image');
+            onNavigate(mediaNavDestination('image', destination));
+          }}
+        >
           {t('Image')}
         </Button>
         <Button variant="plain" type="button" className="om-home-topnav-link" aria-current={onVideo ? 'page' : undefined} onClick={() => { click('nav_media', 'video'); onNavigate(mediaNavDestination('video', destination)); }}>
@@ -361,6 +416,31 @@ export function HomeTopNav({
         <ApplicationAccountMenu variant="header" settings={settings} openSettings={openSettings} trackingPage={trackingPage} />
         <DesktopWindowControls />
       </div>
+      {imageMenuOpen && imageMenuPos && typeof document !== 'undefined' && createPortal(
+        <div
+          className="om-selection-panel om-media-mega-menu om-home-topnav-mega"
+          style={{ left: `${imageMenuPos.left}px`, top: `${imageMenuPos.top}px` }}
+          onPointerEnter={clearImageMenuTimer}
+          onPointerLeave={scheduleCloseImageMenu}
+        >
+          <Suspense fallback={null}>
+            <LazyTopNavImageMegaMenu
+              catalog={imageCatalog.catalog}
+              destination={destination}
+              trackingPage={trackingPage}
+              openAccount={() => {
+                setImageMenuOpen(false);
+                openSettings('account');
+              }}
+              onNavigate={next => {
+                setImageMenuOpen(false);
+                onNavigate(next);
+              }}
+            />
+          </Suspense>
+        </div>,
+        document.body,
+      )}
     </header>
   );
 }

@@ -5,7 +5,7 @@ import { imageFeatures } from '../../../shared/image-features';
 import { videoFeatures } from '../../../shared/video-features';
 import { isFeatureScene, sceneFeature, sceneVideoFeature, supportsScene, type StudioDestination, type StudioScene } from './creativeStudios';
 import type { loadGateway } from './gatewayClient';
-import { generationAccountPrompt, isOpenDesignProvider, isUnifiedCloudGateway, modelFamilyLabel, providerRank, providerReady, studioModelRank, withOpenDesignModels } from './imageMenuModels';
+import { generationAccountPrompt, isFreeAfterSignInImageModel, isOpenDesignProvider, isUnifiedCloudGateway, modelFamilyLabel, providerRank, providerReady, studioModelRank, withOpenDesignModels } from './imageMenuModels';
 import { hubIdForModelSpec, isModelHubId, matchesModelHubText, prefersModelHubText, type ModelHubId } from './modelHubMeta';
 
 /**
@@ -112,6 +112,7 @@ export function creationModels(
   // Keep the chosen hub model visible when attached references exceed its limits; the composer
   // validates the references rather than switching a restored draft to another model.
   const compatible = fitting.length && templateModelId !== 'hub:nano-banana-3' ? fitting : listed;
+  const freeImageScene = scene?.id === 'text-to-image';
   const available = compatible.filter(model => isModelRunnableOnProvider(model, providers));
   const pinned = modelId ? compatible.find(model => model.id === modelId) : undefined;
   const capRecommended = activeCap && (activeCap.executor.kind === 'prompt-preset' || activeCap.executor.kind === 'dedicated-model')
@@ -127,10 +128,13 @@ export function creationModels(
   const nb3Hub = templateModelId === 'hub:nano-banana-3';
   const nb3Provider = providers.find(provider => provider.id === 'opendesign' && provider.credentialSource === 'environment');
   const nb3Strict = nb3Hub && (!nb3Provider || nb3Provider.mediaEntitlement !== 'included' || nb3Provider.plan === 'free');
+  const freeAccountPreview = freeImageScene && accountPrompt === 'upgrade'
+    ? accountPreviews.find(isFreeAfterSignInImageModel)
+    : undefined;
   const automatic = nb3Strict ? templateMatch(available) ?? templateMatch(compatible)
     : templateMatch(available) ?? recommended(available)
       ?? available.find(model => model.id === gateway?.status.routes[modality]) ?? available[0]
-      ?? templateMatch(accountPreviews) ?? recommended(accountPreviews) ?? accountPreviews[0]
+      ?? templateMatch(accountPreviews) ?? freeAccountPreview ?? recommended(accountPreviews) ?? accountPreviews[0]
       ?? (scene ? templateMatch(compatible) ?? recommended(compatible) ?? compatible[0] : undefined);
   const preferred = pinned ?? (modelId && !featureScene ? undefined : automatic);
   const selected = available.find(model => model.id === preferred?.id);

@@ -56,6 +56,9 @@ export function PricingEntry({
     reportYearEndView(trackingPage, 'header', 'pricing_entry', { ...yearEnd, hook_id: 'header_pricing', entry_id: entryId });
     reportYearEndViewV2(layout === 'sidebar' ? 'sidebar_card' : 'pricing_entry', routeCtx.page, entryId, {}, templateTrackingIds());
   });
+  if (layout === 'sidebar' && !signedIn) {
+    return null;
+  }
 
   function open(event: MouseEvent<HTMLAnchorElement>) {
     const clickedEntryId = entryId;

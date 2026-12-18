@@ -1263,7 +1263,9 @@ it.each([
     expect(container.querySelector('.om-creation-prompt-footer, .om-creation-save-note, .om-creation-billing')).toBeNull();
     expect(picker('Provider').querySelector('.om-picker-trigger-label')?.textContent).toBe('OpenDesign');
     expect(picker('Generation model').textContent).toMatch(
-      state === 'guest' ? /Plus and above/ : modality === 'image' ? /(Plus|Pro \/ Max)/ : /Requires upgrade to Plus/,
+      state === 'guest'
+        ? (sceneId === 'text-to-image' ? /Free/ : /Plus and above/)
+        : modality === 'image' ? /(Plus|Pro \/ Max)/ : /Requires upgrade to Plus/,
     );
     expect(container.querySelector('[data-generation-offer]')).toBeNull();
     expect(container.querySelector('[data-testid="studio-free-gate"]')).toBeNull();
@@ -1272,7 +1274,11 @@ it.each([
     } else {
       expect(container.querySelector('.om-provider-setup')).toBeNull();
     }
-    expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.disabled).toBe(true);
+    if (state === 'guest' && sceneId === 'text-to-image') {
+      expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')?.textContent).toContain('Sign in for free images');
+    } else {
+      expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.disabled).toBe(true);
+    }
     await click(picker('Provider'));
     expect(optionNames()).toEqual(['OpenDesign', 'OpenDesign Cloud', ...(hasCodex ? ['Codex', 'fal.ai'] : [])]);
     await click(picker('Provider'));
@@ -2469,7 +2475,11 @@ it.each(['guest', 'free'] as const)('shows interactive image and video generatio
   const qualityOptions = imageOptions('Quality');
   expect(qualityOptions.map(node => node.textContent?.trim())).toEqual(['low', 'medium', 'high']);
   expect(qualityOptions[1].getAttribute('aria-pressed')).toBe('true');
-  expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.disabled).toBe(true);
+  if (state === 'guest') {
+    expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')?.textContent).toContain('Sign in for free images');
+  } else {
+    expect(container.querySelector<HTMLButtonElement>('.om-creation-submit-button')!.disabled).toBe(true);
+  }
   await act(async () => qualityOptions[2].click());
   expect(qualityOptions[2].getAttribute('aria-pressed')).toBe('true');
   const imgUpdater = setImageDraft.mock.calls.at(-1)?.[0] as ((current: AssetDraft) => AssetDraft);

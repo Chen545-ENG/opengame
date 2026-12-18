@@ -24,7 +24,7 @@ import { openPlansDialogWith, routeUpgradeClick } from './upgradeRouting';
 import { normalizePlanTier } from './yearEndFlagships';
 import { YearEndExposure, interactionMethod, reportYearEndClick, reportYearEndClickV2, reportYearEndView, reportYearEndViewV2, yearEndExposureKey, yearEndFields } from './yearEndTracking';
 import { ModelAvatar, ProviderAvatar } from './settingsPrimitives';
-import { imageModelBadge, isOpenDesignProvider, modelFamilyKey, modelFamilyLabel, openDesignImageModelTier, providerDisplayName, providerRank, providerReady } from './imageMenuModels';
+import { imageModelBadge, isFreeAfterSignInImageModel, isOpenDesignProvider, modelFamilyKey, modelFamilyLabel, openDesignImageModelTier, providerDisplayName, providerRank, providerReady } from './imageMenuModels';
 import videoVfxBullet from './scene-art/video-vfx-bullet.webp';
 import videoVfxBulletClip from './scene-art/video-vfx-bullet.mp4?url';
 import videoVfxLiquid from './scene-art/video-vfx-liquid.webp';
@@ -130,14 +130,14 @@ export function GenerationModelPickers({ models, preferred, modelHeading, disabl
 /**
  * Studio creation: choose the provider, then one of its models. Providers needing setup keep their configuration action.
  */
-export function CreationModelPicker({ models, providers, selected, imageDock, providerHeading, providerNotice, modelHeading, disabled, onChoose, onLockedModelClick, onManageProviders, onConfigureProvider, accountPrompt, account: accountProp, hideProvider = false, suppressCampaign = false, appearance = 'standard', layout = 'default', active = true, popupClassName }: {
+export function CreationModelPicker({ models, providers, selected, imageDock, providerHeading, providerNotice, modelHeading, disabled, onChoose, onLockedModelClick, onManageProviders, onConfigureProvider, accountPrompt, account: accountProp, showImageTierBadges = false, hideProvider = false, suppressCampaign = false, appearance = 'standard', layout = 'default', active = true, popupClassName }: {
   imageDock?: ImageDockSettings & {
     automatic?: Model;
     autoSelected: boolean;
     preview?: boolean;
   };
   models: Model[]; providers: ProviderState[]; selected?: Model; providerHeading?: ReactNode; providerNotice?: ReactNode; modelHeading: ReactNode; disabled: boolean;
-  accountPrompt?: 'sign-in' | 'upgrade'; account?: AccountSummary | null; hideProvider?: boolean; suppressCampaign?: boolean; onChoose: (id: string) => void; onLockedModelClick?: (model: Model) => void; onManageProviders?: () => void; onConfigureProvider?: (providerId: string) => void; appearance?: 'standard' | 'boxed'; layout?: 'default' | 'video-hero' | 'dock'; active?: boolean; popupClassName?: string;
+  accountPrompt?: 'sign-in' | 'upgrade'; account?: AccountSummary | null; showImageTierBadges?: boolean; hideProvider?: boolean; suppressCampaign?: boolean; onChoose: (id: string) => void; onLockedModelClick?: (model: Model) => void; onManageProviders?: () => void; onConfigureProvider?: (providerId: string) => void; appearance?: 'standard' | 'boxed'; layout?: 'default' | 'video-hero' | 'dock'; active?: boolean; popupClassName?: string;
 }) {
   const { locale, t } = useI18n();
   const campaign = useBlackFridayActive() && !suppressCampaign;
@@ -206,6 +206,17 @@ export function CreationModelPicker({ models, providers, selected, imageDock, pr
         if (freeEntitled) return { kind: 'none', locked: false };
         if (imageTier === 'pro') return { kind: 'pro', label: 'Pro / Max', locked: true };
         return { kind: 'plus', label: 'Plus', locked: true };
+      }
+    }
+    if (showImageTierBadges && !signedInAccount && accountPrompt === 'sign-in' && imageTier) {
+      const normalizedId = model.modelId.trim().toLowerCase();
+      if (
+        normalizedId === 'gpt-image-2.6-flare'
+        || normalizedId === 'gpt-image-2.6-sunburst'
+        || normalizedId === 'seedream-5.5'
+        || normalizedId === 'seedream-5.0-flash'
+      ) {
+        return { kind: 'free', label: 'Free', locked: false };
       }
     }
     const isCloudHostedModel = model.provider === 'opendesign' && isUnifiedCloudGateway(providers);
@@ -295,7 +306,10 @@ export function CreationModelPicker({ models, providers, selected, imageDock, pr
   const chooseProvider = (providerId: string) => {
     const candidates = models.filter(model => model.provider === providerId);
     const same = selected && candidates.find(model => modelFamilyKey(model) === modelFamilyKey(selected));
-    const next = same ?? candidates.find(model => isModelRunnableOnProvider(model, providers)) ?? candidates[0];
+    const next = same
+      ?? (signedInAccount ? candidates.find(isFreeAfterSignInImageModel) : undefined)
+      ?? candidates.find(model => isModelRunnableOnProvider(model, providers))
+      ?? candidates[0];
     if (next && next.id !== selected?.id) onChoose(next.id);
   };
   const visibleProviders = open === 'provider' && needle

@@ -42,6 +42,7 @@ import {
   resolveGenerationParameters,
   validateGenerationOptions,
 } from '../../../shared/generation-options';
+import type { AccountSummary } from '../../../shared/provider-directory';
 import { notifyProvidersChanged } from './useProviderDirectory';
 import { useWorkspaceChrome } from './WorkspaceFrame';
 import { useMediaCatalog } from './useMediaCatalog';
@@ -65,6 +66,9 @@ import { newCampaignEntryId } from './campaignAttribution';
 import { saveUpgradeIntent } from './upgradeIntent';
 import { useV2RouteContext } from '../router/V2RouteContext';
 import { StudioFreeGateCard } from './monetization/StudioFreeGateCard';
+import { openExternalUrl } from '../utils/platformHost';
+import { campaignPricingUrl, productCampaignSource } from './campaignAttribution';
+import { openPlansDialogWith } from './upgradeRouting';
 import { send } from './reporting';
 import { trackV2ElementClicked, trackV2ElementViewedWithEntryId } from './trackingV2';
 import { normalizeHookId, sanitizeSnakeEnum } from '../../../tracking/v2/contract.ts';
@@ -87,16 +91,19 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
 }) {
   const { t, locale } = useI18n(), { openModelSettings, openProviderSettings, openAccountSettings, openSubscriptionSettings } = useWorkspaceChrome();
   const modelProvidersEnabled = useCloudFeatureEnabled('modelProviders');
+  const [signInBusy, setSignInBusy] = useState(false);
+  const [upgradeOpening, setUpgradeOpening] = useState(false);
   const trackingPage = studio ? 'creative_studio' as const : 'assets' as const;
   const studioId = studio?.destination.studio.id;
   const effectiveStudioId = studioId ?? 'assets';
   const cloudWeb = useCloudWebMode();
   const knownCloudGuest = useIsKnownCloudGuest();
-  const { account, refresh: refreshAccount } = useAccountSummary({ eager: cloudWeb });
-  const hostedGuest = cloudWeb && (knownCloudGuest || studio?.guestPreview || account?.state === 'signed-out');
   const scene = studio?.destination.scene;
   const imageWorkspace = studio?.destination.studio.id === 'design' && scene?.modality === 'image';
   const videoWorkspace = studio?.destination.studio.id === 'cinema' && scene?.modality === 'video';
+  const textToImageScene = Boolean(imageWorkspace && scene?.id === 'text-to-image');
+  const { account, refresh: refreshAccount } = useAccountSummary({ eager: cloudWeb || textToImageScene });
+  const hostedGuest = cloudWeb && (knownCloudGuest || studio?.guestPreview || account?.state === 'signed-out');
   const offerWorkspace = imageWorkspace || studio?.destination.studio.id === 'cinema';
   const videoLanding = Boolean(studio?.destination.landing && scene?.modality === 'video');
   const mediaWorkspace = imageWorkspace || videoLanding || videoWorkspace;
@@ -480,6 +487,10 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
   const promptReady = Boolean(draft.prompt.trim() || promptOptional);
   const submitRef = useRef<(autoRetry?: boolean) => Promise<void>>(async () => {});
   const submit = async (autoRetry = false) => {
+    if (textToImageScene && account?.state === 'signed-in' && !promptReady && !accountNotIncluded) {
+      document.getElementById(promptId)?.focus();
+      return;
+    }
     if (!selected || accountNotIncluded || !promptReady || busy || uploadingReferences || invalidReferences || capabilityBlocked) return;
     // Recheck the absolute expiry at click time even when an idle tab hasn't rerendered.
     if (nb3FreeContext && !isModelRunnableOnProvider(selected, gateway?.status.providers ?? [])) {
@@ -1047,7 +1058,7 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
     : gateway && !failed && (!cloudModelsUnavailable || studio?.guestPreview) && (studio ? compatible.length > 0 : choices.length > 0) ? (studio
     ? <CreationModelPicker imageDock={imageDock} models={compatible} providers={gateway.status.providers} selected={preferred} appearance={formAppearance} layout={pickerLayout} active={active}
       hideProvider={unifiedCloudOnly} suppressCampaign={mediaWorkspace}
-      accountPrompt={accountPrompt} providerHeading={providerHeading} modelHeading={studioModelHeading} disabled={busy} onChoose={chooseModel}
+      accountPrompt={accountPrompt} account={account} showImageTierBadges={textToImageScene} providerHeading={providerHeading} modelHeading={studioModelHeading} disabled={busy} onChoose={chooseModel}
       onLockedModelClick={lockedModel => {
         const entryId = newCampaignEntryId();
         trackV2ElementClicked(
@@ -1134,11 +1145,117 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
       }
       catch { /* Keep invalid JSON or conflicting parameters in the local editor until corrected. */ }
     }} />;
+  const emeraldPrimary = isVideoSidebar || isDock;
+  const signedInAccount = account?.state === 'signed-in';
+  const freePlanAccount = signedInAccount && account?.plan?.trim().toLowerCase() === 'free';
+  const rawBalance = account?.balance != null ? String(account.balance).trim() : '';
+  const numericBalance = rawBalance ? Number(rawBalance.replace(/[^0-9.-]/g, '')) : NaN;
+  const lowTrialBalance = Boolean(
+    freePlanAccount
+    && !account?.billingUnavailable
+    && Number.isFinite(numericBalance)
+    && numericBalance <= 0.03,
+  );
+  const showTrialLowUpgrade = Boolean(textToImageScene && lowTrialBalance);
+  const openTrialUpgrade = async () => {
+    if (upgradeOpening) return;
+    const entryId = tracking.newTrackingId();
+    setPendingAttribution('subscription', 'studio_generate', entryId, { studioId: effectiveStudioId, modality: draft.modality });
+    send('ui_click', {
+      page_name: trackingPage,
+      area: 'asset_create',
+      element: 'open_pricing',
+      hook_id: 'studio_generate',
+      entry_id: entryId,
+      studio_id: effectiveStudioId,
+      modality: draft.modality,
+    });
+    setUpgradeOpening(true);
+    try {
+      await openPlansDialogWith({
+        hookId: 'studio_generate',
+        entryId,
+        studioId: effectiveStudioId,
+        modality: draft.modality,
+      });
+    } catch {
+      const fallbackUrl = campaignPricingUrl(locale, productCampaignSource('header_pricing'), entryId, {
+        studioId: effectiveStudioId,
+        modality: draft.modality,
+      });
+      await openExternalUrl(fallbackUrl).catch(() => {
+        (openSubscriptionSettings ?? openAccountSettings ?? openModelSettings)();
+      });
+    } finally {
+      if (mounted.current) setUpgradeOpening(false);
+    }
+  };
+  const trialLowUpgradeBar = showTrialLowUpgrade ? (
+    <Button
+      variant="plain"
+      type="button"
+      className="om-trial-low-upgrade"
+      data-testid="trial-low-upgrade-bar"
+      disabled={upgradeOpening}
+      onClick={() => void openTrialUpgrade()}
+    >
+      <span className="om-trial-low-lead">
+        <RemixIcon name="flashlight-fill" size={14} className="om-trial-low-icon" />
+        <span className="om-trial-low-copy">{t('Free trial credits running low')}</span>
+      </span>
+      <span className="om-trial-low-action">
+        <span>{t('Upgrade to Plus')}</span>
+        <RemixIcon name="arrow-right-line" size={14} className="om-trial-low-arrow" />
+      </span>
+    </Button>
+  ) : null;
+  const imageLoginCta = Boolean(textToImageScene && accountPrompt === 'sign-in' && !selected);
+  const startImageSignIn = async () => {
+    if (account?.state === 'authorizing') {
+      if (account.authorizationUrl && !account.syncing) {
+        window.open(account.authorizationUrl, '_blank', 'noopener,noreferrer');
+      } else {
+        (openAccountSettings ?? openModelSettings)();
+      }
+      return;
+    }
+    const entryId = tracking.newTrackingId();
+    setPendingAttribution('sign_in', 'studio_generate', entryId, { studioId: effectiveStudioId, modality: draft.modality });
+    send('ui_click', { page_name: trackingPage, area: 'asset_create', element: 'sign_in', hook_id: 'studio_generate', entry_id: entryId, studio_id: effectiveStudioId, modality: draft.modality });
+    setSignInBusy(true);
+    try {
+      const started = await gatewayRequest<AccountSummary>('settings/account/login', 'POST', {
+        hookId: 'studio_generate',
+        entryId,
+        studioId: effectiveStudioId,
+        modality: draft.modality,
+      });
+      notifyProvidersChanged();
+      void refreshAccount(true);
+      if (started?.authorizationUrl && started.browserOpened === false) {
+        window.open(started.authorizationUrl, '_blank', 'noopener,noreferrer');
+      }
+      if (started?.errorCode && started.state !== 'authorizing' && started.state !== 'signed-in') {
+        (openAccountSettings ?? openModelSettings)();
+      }
+    } catch {
+      (openAccountSettings ?? openModelSettings)();
+    } finally {
+      if (mounted.current) setSignInBusy(false);
+    }
+  };
   const generateAction = hostedGuest
     ? { disabled: busy || uploadingReferences, onClick: () => void signInToGenerate() }
-    : { disabled: busy || uploadingReferences || !selected || accountNotIncluded || !promptReady || invalidReferences || capabilityBlocked, onClick: () => void submit() };
+    : {
+        disabled: busy || uploadingReferences || !selected || accountNotIncluded || !promptReady || invalidReferences || capabilityBlocked,
+        onClick: () => void submit(),
+      };
   const generateLabel = t(!hostedGuest && busy ? 'Submitting your idea…' : featureRule?.actionLabel ?? kind.action);
-  const generate = !hostedGuest && !mediaWorkspace && setupProvider ? <Button variant="plain" className="om-button om-creation-submit-button" data-primary onClick={() => configureProvider(setupProvider)}>
+  const generate = imageLoginCta ? <Button variant="plain" className="om-button om-creation-submit-button om-creation-login-cta" data-primary
+    disabled={signInBusy || (account?.state === 'authorizing' && account.syncing)} onClick={() => void startImageSignIn()}>
+    <RemixIcon name="sparkling-fill" size={emeraldPrimary ? 16 : 19} />{t(signInBusy ? 'Signing in…' : 'Sign in for free images')}
+    <RemixIcon name="arrow-right-line" size={18} />
+  </Button> : !hostedGuest && !mediaWorkspace && setupProvider ? <Button variant="plain" className="om-button om-creation-submit-button" data-primary onClick={() => configureProvider(setupProvider)}>
     <RemixIcon name="plug-line" size={19} />{t('Set up to generate')}<RemixIcon name="arrow-right-line" size={18} />
   </Button> : isVideoSidebar || isDock ? <Button
     variant="primary"
@@ -1567,6 +1684,7 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
           )}
         </div>
       )}
+      {trialLowUpgradeBar}
       <div ref={dockCardRef} className="om-image-dock-card" data-dragging={draggingFiles || undefined}>
         <div className="om-dock-body">
           {(dockHeader || showCollapseHandle) && (
@@ -1712,7 +1830,7 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
               {!hostedGuest && setup}
               {modelNotice}
             </div>
-            <div className="om-media-submit">{generate}</div>
+            <div className="om-media-submit">{trialLowUpgradeBar}{generate}</div>
           </>}
         </div>
       )}
