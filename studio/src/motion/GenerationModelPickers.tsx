@@ -202,22 +202,14 @@ export function CreationModelPicker({ models, providers, selected, imageDock, pr
       }
       if (isFreePlanUser) {
         const freeEntitled = isModelFreeEntitled(model);
-        if (imageTier === 'free' && freeTrialActive && freeEntitled) return { kind: 'free', label: 'Free', locked: false };
+        if (isFreeAfterSignInImageModel(model) && freeTrialActive && freeEntitled) return { kind: 'free', label: 'Free', locked: false };
         if (freeEntitled) return { kind: 'none', locked: false };
         if (imageTier === 'pro') return { kind: 'pro', label: 'Pro / Max', locked: true };
         return { kind: 'plus', label: 'Plus', locked: true };
       }
     }
-    if (showImageTierBadges && !signedInAccount && accountPrompt === 'sign-in' && imageTier) {
-      const normalizedId = model.modelId.trim().toLowerCase();
-      if (
-        normalizedId === 'gpt-image-2.6-flare'
-        || normalizedId === 'gpt-image-2.6-sunburst'
-        || normalizedId === 'seedream-5.5'
-        || normalizedId === 'seedream-5.0-flash'
-      ) {
-        return { kind: 'free', label: 'Free', locked: false };
-      }
+    if (showImageTierBadges && !signedInAccount && accountPrompt === 'sign-in' && isFreeAfterSignInImageModel(model)) {
+      return { kind: 'free', label: 'Free', locked: false };
     }
     const isCloudHostedModel = model.provider === 'opendesign' && isUnifiedCloudGateway(providers);
     if (signedInAccount && isFreePlanUser && isCloudHostedModel && !isModelRunnableOnProvider(model, providers)) {

@@ -119,7 +119,7 @@ export function ImageMegaMenu({ catalog, destination, onNavigate, trackingPage =
   const freeAfterSignInKeys = useMemo(() => {
     if (!showSignedOutBonus || rows.length === 0) return new Set<string>();
     const preferred = rows.filter(family => isFreeAfterSignInImageModel(family.representative));
-    const picked = preferred.length >= 2 ? preferred.slice(0, 2) : rows.slice(0, Math.min(2, rows.length));
+    const picked = preferred.length > 0 ? preferred : rows.slice(0, Math.min(2, rows.length));
     return new Set(picked.map(family => family.key));
   }, [rows, showSignedOutBonus]);
   const pinned = catalog?.models.find(model => model.id === destination?.model);
