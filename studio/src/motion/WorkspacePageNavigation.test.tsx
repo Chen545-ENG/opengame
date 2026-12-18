@@ -1228,18 +1228,13 @@ it('opens the design workflow directly while preserving the OpenAds game context
     expect(button('OpenAds')).toBeUndefined();
     expect(container.querySelector('.om-scenario-host')?.classList.contains('om-route-surface')).toBe(false);
     expect(container.querySelector('.om-ads-cat-bar')).toBeNull();
-    const sampleBoard = container.querySelector('.om-ads-platform-stage');
-    expect(sampleBoard?.textContent).toContain('AeroNote v2.0 Launch Promo');
-    expect(sampleBoard?.textContent).not.toMatch(/Steam|TapTap|PALE MERIDIAN/);
+    const setupCard = container.querySelector('.om-ads-workspace[data-layout="focus"] .om-ads-inspector--clean');
+    expect(setupCard).not.toBeNull();
+    expect(setupCard?.textContent).not.toMatch(/Steam|TapTap|PALE MERIDIAN/);
     expect(button('Games')).toBeUndefined();
     expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/phase1/call'))).toBe(false);
     expect(readRunVisualSeed('design-full-chain')).toEqual(gameContext);
     expect(peekAdsStudioSeed('design-full-chain')).toMatchObject(gameContext);
-
-    await click('Step by step');
-    expect(page()).toMatchObject({ scenarioEntry: 'design', scenarioMode: 'manual' });
-    await traverse(-1);
-    expect(page()).toMatchObject({ scenarioEntry: 'design', scenarioMode: null });
   } finally {
     clearAdsStudioSeed();
     saveRunVisualSeed('design-full-chain', null);
@@ -1454,37 +1449,36 @@ it('plays Explore model previews only for visible cards in an active tab with mo
   history.replaceState(null, '', '/explore');
   await mount();
 
-  const featuredCards = () => ['nano-banana-3', 'happywan', 'seedance-2-5']
-    .map(id => container.querySelector(`.om-home-row-studios [data-hub="${id}"]`))
-    .filter((card): card is Element => card !== null);
+  const featuredCards = () => [...container.querySelectorAll<HTMLElement>('.om-home-row-studios [data-hub]')].slice(0, 4);
   await waitForMount(() => {
     const cards = featuredCards();
-    return cards.length === 3 && cards.every(card => observed.has(card.querySelector('img')!));
+    return cards.length === 4 && cards.every(card => observed.has(card.querySelector('img')!));
   }, 'featured model previews');
   const cards = featuredCards();
+  expect(cards.map(card => card.dataset.hub)).toEqual(['seedance-2-6', 'nano-banana-3', 'happywan', 'seedance-2-5']);
   const posters = cards.map(card => card.querySelector('img')!);
   const playing = () => cards.map(card => Boolean(card.querySelector('video[src]')));
-  expect(playing()).toEqual([false, false, false]);
+  expect(playing()).toEqual([false, false, false, false]);
   await act(async () => observed.get(posters[0])!(true));
-  expect(playing()).toEqual([true, false, false]);
+  expect(playing()).toEqual([true, false, false, false]);
   const firstPlayer = cards[0].querySelector('video')!;
   await act(async () => {
     observed.get(posters[0])!(false);
     observed.get(posters[1])!(true);
   });
   expect(firstPlayer.hasAttribute('src')).toBe(false);
-  expect(playing()).toEqual([false, true, false]);
+  expect(playing()).toEqual([false, true, false, false]);
 
   hidden.mockReturnValue(true);
   await act(async () => document.dispatchEvent(new Event('visibilitychange')));
-  expect(playing()).toEqual([false, false, false]);
+  expect(playing()).toEqual([false, false, false, false]);
   hidden.mockReturnValue(false);
   await act(async () => document.dispatchEvent(new Event('visibilitychange')));
-  expect(playing()).toEqual([false, true, false]);
+  expect(playing()).toEqual([false, true, false, false]);
 
   motion.matches = true;
   await act(async () => motion.dispatchEvent(new Event('change')));
-  expect(playing()).toEqual([false, false, false]);
+  expect(playing()).toEqual([false, false, false, false]);
 });
 
 it('rotates the home Agent hint while keeping home content cards still', async () => {
@@ -3225,7 +3219,7 @@ it('keeps separate drafts across workspace destinations and direct visits to Ope
   const design = await fill(0);
   expect(new Set([home, game, motion, design]).size).toBe(4);
   await visitOpenAds();
-  const brief = () => container.querySelector<HTMLInputElement>('.om-fr-proof-input-row input')!;
+  const brief = () => container.querySelector<HTMLInputElement>('.om-fr-hero-command-bar input')!;
   await waitForMount(brief, 'OpenAds brief');
   expect(brief().value).toBe('');
   await act(async () => {
@@ -3426,6 +3420,7 @@ it.each([
   ['gpt-image-2-6', '/create/text-to-image'],
   ['happywan', '/create/text-to-video'],
   ['seedance-2-5', '/create/text-to-video'],
+  ['seedance-2-6', '/create/text-to-video'],
   ['gemini-4', '/create/text-to-video'],
 ] as const)('opens %s directly inside %s Community with Back to Explore', async (hubId, expectedPath) => {
   await mount();

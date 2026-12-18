@@ -11,6 +11,7 @@ import type { SuperAgentHandoffPayload } from '../../../shared/capability-hub';
 import { BrandLogo } from '../../../packages/design-system/react/BrandLogo';
 import { send, slugField } from './reporting';
 import { trackV2ElementClicked } from './trackingV2';
+import { isSeedance26, useSeedanceImpression } from './seedanceTracking';
 import { sanitizeSnakeEnum } from '../../../tracking/v2/contract.ts';
 import { homeBriefHandoff, queueSuperAgentHandoff } from './superAgentHandoff';
 import { clearAuthPendingDraft, isHomeBriefDraftAction, matchesAuthReturnPath, readAuthPendingDraft } from './authRecoveryStore';
@@ -26,6 +27,8 @@ import nanoBananaHeroVideo from './model-hubs/nano-banana-3/explore-featured-nan
 import nanoBananaHeroPoster from './model-hubs/nano-banana-3/hero-car.webp';
 import seedancePreviewVideo from './model-hubs/seedance-2-5/explore-featured-seedance-2-5.mp4?no-inline';
 import seedanceWordmark from './model-hubs/seedance-2-5/wordmark.webp';
+import seedance26PreviewVideo from './model-hubs/seedance-2-6/explore-featured-seedance-2-6.mp4?no-inline';
+import seedance26Wordmark from './model-hubs/seedance-2-6/wordmark.svg';
 import './homeLanding.css';
 
 /** Rotating hint words in the Agent box, one per kind of work, like a search box's placeholder. */
@@ -171,6 +174,7 @@ function HappyWanFeaturedCard({ hub, active, onOpen }: { hub: ModelHubCardMeta; 
 const SEEDANCE_CARD_POSTER = 'https://static-public-media.higgsfield.ai/katana-presets/ca5b7b18-27be-487c-9cd2-f31a745e7973.webp';
 
 function SeedanceFeaturedCard({ hub, active, onOpen }: { hub: ModelHubCardMeta; active: boolean; onOpen: () => void }) {
+  const isSeedance26 = hub.id === 'seedance-2-6';
   return (
     <Button
       variant="plain"
@@ -180,13 +184,15 @@ function SeedanceFeaturedCard({ hub, active, onOpen }: { hub: ModelHubCardMeta; 
       aria-label={hub.title}
       onClick={onOpen}
     >
-      <FeaturedModelPreview active={active} poster={SEEDANCE_CARD_POSTER} src={seedancePreviewVideo}
+      <FeaturedModelPreview active={active} eager={isSeedance26}
+        poster={isSeedance26 ? hub.poster : SEEDANCE_CARD_POSTER}
+        src={isSeedance26 ? seedance26PreviewVideo : seedancePreviewVideo}
         posterClassName="om-home-seedance-art" videoClassName="om-home-seedance-video" />
       <span className="om-home-seedance-lockup" aria-hidden="true">
         <span className="om-home-seedance-brand">
           <BrandLogo variant="editor" compact />
         </span>
-        <img className="om-home-seedance-wordmark" src={seedanceWordmark} alt="" />
+        <img className="om-home-seedance-wordmark" src={isSeedance26 ? seedance26Wordmark : seedanceWordmark} alt="" />
       </span>
     </Button>
   );
@@ -200,7 +206,7 @@ function ModelHubCard({ hub, active, onOpen }: { hub: ModelHubCardMeta; active: 
   if (hub.id === 'happywan') {
     return <HappyWanFeaturedCard hub={hub} active={active} onOpen={onOpen} />;
   }
-  if (hub.id === 'seedance-2-5') {
+  if (hub.id === 'seedance-2-5' || hub.id === 'seedance-2-6') {
     return <SeedanceFeaturedCard hub={hub} active={active} onOpen={onOpen} />;
   }
   return (
@@ -236,6 +242,8 @@ export function HomeLanding({ showCampaignHero, heroRenderedExternally = false, 
   const hostedGame = cloudMode && currentProductId() === 'opengame';
   const showAgent = !hostedGame || gamesEnabled;
   const hubs = modelHubCards.filter(hub => gamesEnabled || hub.id !== 'fable-5-2');
+  const campaignIndex = hubs.findIndex(hub => isSeedance26(hub.id));
+  const modelRail = useSeedanceImpression('rail', active && campaignIndex >= 0, campaignIndex + 1);
   const [allowPreviewPlayback, setAllowPreviewPlayback] = useState(false);
   useEffect(() => {
     if (typeof IntersectionObserver !== 'function' || typeof window.matchMedia !== 'function') return;
@@ -277,7 +285,7 @@ export function HomeLanding({ showCampaignHero, heroRenderedExternally = false, 
       motion.removeEventListener('change', update);
     };
   }, []);
-  const track = (extra: Record<string, string>) =>
+  const track = (extra: Record<string, string | number>) =>
     send('ui_click', { page_name: 'explore', area: 'explore_featured', element: 'open_studio', ...extra });
 
   return (
@@ -300,7 +308,7 @@ export function HomeLanding({ showCampaignHero, heroRenderedExternally = false, 
           onOpenAgent();
         }} />
       </div>}
-      <section className="om-home-row-studios-section" aria-label={t('Models')}>
+      <section ref={modelRail} className="om-home-row-studios-section" aria-label={t('Models')}>
         <HorizontalRail label="Models" className="om-home-row-studios-rail" viewportClassName="om-home-row om-home-row-studios">
           {hubs.map((hub, index) => (
             <ModelHubCard
@@ -314,9 +322,9 @@ export function HomeLanding({ showCampaignHero, heroRenderedExternally = false, 
                   element: 'open',
                   position: index + 1,
                   option_value: sanitizeSnakeEnum(hub.id),
-                  nav_target: 'explore',
+                  nav_target: isSeedance26(hub.id) ? 'studio' : 'explore',
                 });
-                track({ ...slugField('hub_id', hub.id), nav_target: 'model-hub' } as Record<string, string>);
+                track({ ...slugField('hub_id', hub.id), nav_target: 'model-hub', ...(isSeedance26(hub.id) ? { position: index + 1 } : {}) });
                 onOpenModelHub(hub.id);
               }}
             />
