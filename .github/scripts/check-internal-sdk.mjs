@@ -154,7 +154,7 @@ export function validateInternalSdks({
   }
 
   const lockPackages = packageLockJson?.packages ?? {};
-  const lockRootDeps = lockPackages['']?.dependencies ?? {};
+  const lockRootOptionalDeps = lockPackages['']?.optionalDependencies ?? {};
 
   for (const pkg of packages) {
     for (const lockKey of Object.keys(lockPackages)) {
@@ -163,17 +163,23 @@ export function validateInternalSdks({
       }
     }
 
-    for (const section of ['devDependencies', 'optionalDependencies', 'peerDependencies']) {
+    // Public source installations cannot reach the private registry, so the SDKs stay optional:
+    // npm skips them there, while cloud installers verify that both were installed.
+    for (const section of ['dependencies', 'devDependencies', 'peerDependencies']) {
       if (packageJson?.[section]?.[pkg] !== undefined) {
-        errors.push(`${pkg} must be declared in package.json dependencies, not ${section}`);
+        errors.push(`${pkg} must be declared in package.json optionalDependencies, not ${section}`);
       }
     }
+    if (lockPackages['']?.dependencies?.[pkg] !== undefined) {
+      errors.push(`${pkg} must be declared in package-lock.json[""].optionalDependencies, not dependencies`);
+    }
 
-    const pkgDep = packageJson?.dependencies?.[pkg];
-    const lockRootDep = lockRootDeps[pkg];
+    const pkgDep = packageJson?.optionalDependencies?.[pkg];
+    const lockRootDep = lockRootOptionalDeps[pkg];
     const lockEntry = lockPackages[`node_modules/${pkg}`];
     const lockVersion = lockEntry?.version;
-    const baseDep = basePackageJson?.dependencies?.[pkg];
+    // Base revisions before the optional move declared the SDKs in dependencies.
+    const baseDep = basePackageJson?.optionalDependencies?.[pkg] ?? basePackageJson?.dependencies?.[pkg];
 
     const anyHeadPresent =
       pkgDep !== undefined || lockRootDep !== undefined || lockEntry !== undefined;
@@ -181,7 +187,7 @@ export function validateInternalSdks({
     if (!anyHeadPresent) {
       if (baseDep !== undefined && !allowDowngrade) {
         errors.push(
-          `${pkg} was removed from dependencies (base main had ${baseDep}); pass --allow-downgrade or include ${DOWNGRADE_TOKEN} to allow removal`,
+          `${pkg} was removed from optionalDependencies (base main had ${baseDep}); pass --allow-downgrade or include ${DOWNGRADE_TOKEN} to allow removal`,
         );
       }
       continue;
@@ -196,7 +202,7 @@ export function validateInternalSdks({
     ) {
       errors.push(
         `${pkg} 3-point version mismatch: package.json="${pkgDep ?? 'missing'}", ` +
-          `package-lock.json[""].dependencies="${lockRootDep ?? 'missing'}", ` +
+          `package-lock.json[""].optionalDependencies="${lockRootDep ?? 'missing'}", ` +
           `package-lock.json["node_modules/${pkg}"].version="${lockVersion ?? 'missing'}"`,
       );
       continue;
@@ -207,6 +213,10 @@ export function validateInternalSdks({
         `${pkg} version "${pkgDep}" must be strict canonical SemVer (MAJOR.MINOR.PATCH with no prerelease, build metadata, range, or protocol)`,
       );
       continue;
+    }
+
+    if (lockEntry.optional !== true) {
+      errors.push(`${pkg} package-lock.json entry must be marked optional`);
     }
 
     if (!isValidSha512Integrity(lockEntry.integrity)) {

@@ -21,11 +21,15 @@ function project(directory, standalone) {
     assert.deepEqual(manifest[key], lock.packages[""][key], "Outdated lockfile for " + manifest.name + " " + key);
   }
   if (standalone) {
+    // The cloud SDKs are optional dependencies from a private registry; hosted builds never need them.
     for (const sdk of ["@powerformer-internal/pilot-sdk", "@powerformer-internal/shelf-sdk"]) {
-      assert.ok(Object.hasOwn(manifest.dependencies, sdk), "Check the standalone SDK dependencies");
-      delete manifest.dependencies[sdk];
-      delete lock.packages[""].dependencies[sdk];
+      assert.ok(Object.hasOwn(manifest.optionalDependencies ?? {}, sdk), "Check the standalone SDK dependencies");
+      delete manifest.optionalDependencies[sdk];
+      delete lock.packages[""].optionalDependencies[sdk];
       delete lock.packages["node_modules/" + sdk];
+    }
+    for (const target of [manifest, lock.packages[""]]) {
+      if (!Object.keys(target.optionalDependencies).length) delete target.optionalDependencies;
     }
   }
   for (const [name, entry] of Object.entries(lock.packages)) {

@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runtimeEnv } from '../shared/runtime-env.ts';
 import {
   GUARDED_PACKAGES,
   parseSemver,
@@ -26,19 +28,20 @@ function makeLockFixture({
 } = {}) {
   const packageJson = {
     name: 'opengame-fixture',
-    dependencies: {
+    optionalDependencies: {
       ...(pilotVersion !== null ? { '@powerformer-internal/pilot-sdk': pilotVersion } : {}),
       ...(shelfVersion !== null ? { '@powerformer-internal/shelf-sdk': shelfVersion } : {}),
     },
   };
   const packages = {
     '': {
-      dependencies: { ...packageJson.dependencies },
+      optionalDependencies: { ...packageJson.optionalDependencies },
     },
   };
   if (pilotVersion !== null) {
     packages['node_modules/@powerformer-internal/pilot-sdk'] = {
       version: pilotVersion,
+      optional: true,
       ...(pilotIntegrity !== null ? { integrity: pilotIntegrity } : {}),
       ...(pilotResolved !== undefined ? { resolved: pilotResolved } : {}),
     };
@@ -46,6 +49,7 @@ function makeLockFixture({
   if (shelfVersion !== null) {
     packages['node_modules/@powerformer-internal/shelf-sdk'] = {
       version: shelfVersion,
+      optional: true,
       ...(shelfIntegrity !== null ? { integrity: shelfIntegrity } : {}),
       ...(shelfResolved !== undefined ? { resolved: shelfResolved } : {}),
     };
@@ -143,7 +147,7 @@ test('enforces only on main targets and passes through on non-main branches and 
 
 test('rejects 3-point version mismatches and non-dependencies placement', () => {
   const mismatchRoot = makeLockFixture();
-  mismatchRoot.packageLockJson.packages[''].dependencies['@powerformer-internal/shelf-sdk'] = '0.1.1';
+  mismatchRoot.packageLockJson.packages[''].optionalDependencies['@powerformer-internal/shelf-sdk'] = '0.1.1';
   assert.equal(validateInternalSdks(mismatchRoot).ok, false);
 
   const mismatchEntry = makeLockFixture();
@@ -159,6 +163,34 @@ test('rejects 3-point version mismatches and non-dependencies placement', () => 
   const devResult = validateInternalSdks(devDep);
   assert.equal(devResult.ok, false);
   assert.match(devResult.errors[0], /devDependencies/);
+});
+
+test('requires optional placement so public installs skip the private SDKs', () => {
+  // The layout before the optional move: required dependencies make public npm ci fail with E403.
+  const required = makeLockFixture();
+  required.packageJson.dependencies = required.packageJson.optionalDependencies;
+  delete required.packageJson.optionalDependencies;
+  required.packageLockJson.packages[''].dependencies = required.packageLockJson.packages[''].optionalDependencies;
+  delete required.packageLockJson.packages[''].optionalDependencies;
+  const requiredResult = validateInternalSdks(required);
+  assert.equal(requiredResult.ok, false);
+  assert.match(requiredResult.errors.join('\n'), /must be declared in package\.json optionalDependencies, not dependencies/);
+  assert.match(requiredResult.errors.join('\n'), /package-lock\.json\[""\]\.optionalDependencies, not dependencies/);
+
+  const notMarkedOptional = makeLockFixture();
+  delete notMarkedOptional.packageLockJson.packages['node_modules/@powerformer-internal/pilot-sdk'].optional;
+  const markResult = validateInternalSdks(notMarkedOptional);
+  assert.equal(markResult.ok, false);
+  assert.match(markResult.errors.join('\n'), /pilot-sdk package-lock\.json entry must be marked optional/);
+});
+
+test('repository manifest keeps the private SDKs optional', async () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const result = validateInternalSdks({
+    packageJson: JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')),
+    packageLockJson: JSON.parse(await readFile(path.join(root, 'package-lock.json'), 'utf8')),
+  });
+  assert.equal(result.ok, true, result.errors.join('\n'));
 });
 
 test('rejects missing or invalid sha512 integrity', () => {
@@ -238,6 +270,18 @@ test('enforces monotonic SemVer non-regression and supports [allow-sdk-downgrade
   });
   assert.equal(downgrade.ok, false);
   assert.match(downgrade.errors[0], /downgrade blocked/);
+
+  const optionalBaseDowngrade = validateInternalSdks({
+    ...makeLockFixture({ pilotVersion: '0.8.1' }),
+    basePackageJson: {
+      optionalDependencies: {
+        '@powerformer-internal/pilot-sdk': '0.8.2',
+        '@powerformer-internal/shelf-sdk': '0.1.0',
+      },
+    },
+  });
+  assert.equal(optionalBaseDowngrade.ok, false);
+  assert.match(optionalBaseDowngrade.errors[0], /downgrade blocked/);
 
   const allowedFlag = validateInternalSdks({
     ...makeLockFixture({ pilotVersion: '0.8.1' }),
@@ -444,4 +488,68 @@ test('ci.yml standalone job wires check-internal-sdk.mjs before ci-timing.mjs', 
   const timingIdx = standalone.indexOf('node .github/scripts/ci-timing.mjs --workflow-budget');
   assert(sdkIdx > 0 && timingIdx > sdkIdx, 'check-internal-sdk.mjs must run before ci-timing.mjs');
   assert.equal(GUARDED_PACKAGES.length, 2);
+});
+
+async function fakeInstallFixture(t, { installed }) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'sdk-install-verify-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { packageLockJson } = makeLockFixture({ pilotVersion: '0.8.1' });
+  await writeFile(path.join(dir, 'package-lock.json'), JSON.stringify(packageLockJson));
+  // A stand-in npm that "installs" the given SDKs, like npm skipping an unreachable optional package.
+  const bin = path.join(dir, 'bin');
+  await mkdir(bin);
+  const writes = Object.entries(installed).map(([name, version]) =>
+    `mkdir -p node_modules/@powerformer-internal/${name} && printf '{"version":"${version}"}' > node_modules/@powerformer-internal/${name}/package.json`);
+  await writeFile(path.join(bin, 'npm'), `#!/bin/sh\n${writes.join('\n')}\nexit 0\n`, { mode: 0o755 });
+  return { dir, env: { ...runtimeEnv.source, PATH: `${bin}${path.delimiter}${runtimeEnv.source.PATH}` } };
+}
+
+function runInstaller(command, args, options) {
+  try {
+    execFileSync(command, args, { ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    return { status: 0, stderr: '' };
+  } catch (error) {
+    return { status: error.status, stderr: String(error.stderr) };
+  }
+}
+
+const cloudInstaller = fileURLToPath(new URL('../scripts/cloud-npm-ci.sh', import.meta.url));
+const warpInstaller = fileURLToPath(new URL('../scripts/warp-npm-ci.mjs', import.meta.url));
+
+test('cloud and CI installers fail when npm skipped an optional internal SDK', { skip: process.platform === 'win32' }, async t => {
+  for (const [label, installed] of [
+    ['both missing', {}],
+    ['shelf missing', { 'pilot-sdk': '0.8.1' }],
+    ['wrong version', { 'pilot-sdk': '0.8.0', 'shelf-sdk': '0.1.0' }],
+  ]) {
+    const cloud = await fakeInstallFixture(t, { installed });
+    const cloudResult = runInstaller('sh', [cloudInstaller], {
+      cwd: cloud.dir,
+      env: { ...cloud.env, OPENGAME_NPM_REGISTRY: 'https://registry.example.invalid/' },
+    });
+    assert.equal(cloudResult.status, 1, `cloud-npm-ci.sh: ${label}`);
+    assert.match(cloudResult.stderr, /Internal SDK install incomplete/);
+
+    const warp = await fakeInstallFixture(t, { installed });
+    await mkdir(path.join(warp.dir, 'sdk'));
+    const warpResult = runInstaller(process.execPath, [warpInstaller], {
+      cwd: warp.dir,
+      env: { ...warp.env, WARP_NPM_BUILD_DIR: path.join(warp.dir, 'sdk') },
+    });
+    assert.equal(warpResult.status, 1, `warp-npm-ci.mjs: ${label}`);
+    assert.match(warpResult.stderr, /Internal SDK install incomplete/);
+  }
+
+  const complete = { 'pilot-sdk': '0.8.1', 'shelf-sdk': '0.1.0' };
+  const cloud = await fakeInstallFixture(t, { installed: complete });
+  assert.equal(runInstaller('sh', [cloudInstaller], {
+    cwd: cloud.dir,
+    env: { ...cloud.env, OPENGAME_NPM_REGISTRY: 'https://registry.example.invalid/' },
+  }).status, 0);
+  const warp = await fakeInstallFixture(t, { installed: complete });
+  await mkdir(path.join(warp.dir, 'sdk'));
+  assert.equal(runInstaller(process.execPath, [warpInstaller], {
+    cwd: warp.dir,
+    env: { ...warp.env, WARP_NPM_BUILD_DIR: path.join(warp.dir, 'sdk') },
+  }).status, 0);
 });

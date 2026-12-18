@@ -9,8 +9,6 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 import type {
   ClientOptions,
   Command,
@@ -24,6 +22,7 @@ import {
   isPaidGenerationPolicy,
   type PilotMediaPolicy,
 } from '../../../shared/super-agent.ts';
+import { loadPilotSdk } from '../internal-sdk.ts';
 
 export const PILOT_MAX_APPROVAL_TIMEOUT_MS = 900_000;
 
@@ -126,8 +125,6 @@ function withMediaPolicyFence(client: PilotClient, beforeSend: AsyncLocalStorage
   return client;
 }
 
-const require = createRequire(import.meta.url);
-
 export function pilotAddresses(env: NodeJS.ProcessEnv = process.env): string[] {
   return (env.PILOT_URLS ?? '')
     .split(',')
@@ -151,7 +148,7 @@ export function createPilotClient(
   addresses = pilotAddresses(env),
 ): PilotClient | null {
   if (!addresses.length) return null;
-  const { PilotClient } = require(fileURLToPath(import.meta.resolve('@powerformer-internal/pilot-sdk'))) as typeof import('@powerformer-internal/pilot-sdk');
+  const { PilotClient } = loadPilotSdk();
   const beforeSend = new AsyncLocalStorage<() => Promise<void>>();
   const getTicket = options.getTicket ?? ticketSource(env);
   return withMediaPolicyFence(new PilotClient({
