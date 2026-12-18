@@ -5,7 +5,7 @@ import { signupGrantState } from '../../../shared/signup-grant';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
 import { openExternalUrl } from '../utils/platformHost';
-import { triggerLoginBonusSignIn } from './accountLogin';
+import { triggerLoginBonusSignIn } from './directSignIn';
 import { campaignPricingUrl, productCampaignSource } from './campaignAttribution';
 import { setPendingAttribution } from './entitlementAttribution';
 import type { Modality } from './gatewayClient';

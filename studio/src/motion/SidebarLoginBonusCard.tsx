@@ -2,7 +2,7 @@ import { useState, type MouseEvent } from 'react';
 import { Button } from 'open-design-ui/button';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
-import { triggerLoginBonusSignIn } from './accountLogin';
+import { triggerLoginBonusSignIn } from './directSignIn';
 import { useAccountSummary } from './AccountSettings';
 import type { CreativePage } from './exploreTracking';
 import { newTrackingId } from './reporting';

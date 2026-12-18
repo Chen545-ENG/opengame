@@ -7,7 +7,6 @@ import { gatewayRequest } from './gatewayClient';
 import { isOdSilentSignInOptedOut } from './odSilentSignIn';
 import { isBrowserTrackingSuppressed } from './tracking';
 import { appendV2AuthHandoffParams } from './trackingV2';
-import { notifyProvidersChanged } from './useProviderDirectory';
 
 export function buildLoginUrl(
   returnTo = currentReturnToPath(),
@@ -55,40 +54,4 @@ export async function startAccountLogin(attribution: EntryAttribution & { workTy
     return;
   }
   window.location.assign(loginUrl);
-}
-
-/**
- * Shared sign-in trigger for login-bonus CTAs (floating card, Image mega menu, Image Studio CTA).
- * Routes through `startAccountLogin` so hosted cloud-diskless mode uses OIDC `/auth/login` or desktop
- * browser sign-in, while local mode starts `settings/account/login` and refreshes account/provider state.
- */
-export async function triggerLoginBonusSignIn(options: {
-  account: AccountSummary | null | undefined;
-  attribution: EntryAttribution & { workType?: string };
-  refreshAccount?: (force?: boolean) => Promise<unknown> | void;
-  onFallback?: () => void;
-}): Promise<void> {
-  const { account, attribution, refreshAccount, onFallback } = options;
-  if (account?.state === 'authorizing') {
-    if (account.authorizationUrl && !account.syncing) {
-      window.open(account.authorizationUrl, '_blank', 'noopener,noreferrer');
-    } else {
-      onFallback?.();
-    }
-    return;
-  }
-  try {
-    const started = await startAccountLogin(attribution);
-    if (!started) return;
-    notifyProvidersChanged();
-    void refreshAccount?.(true);
-    if (started.authorizationUrl && started.browserOpened === false) {
-      window.open(started.authorizationUrl, '_blank', 'noopener,noreferrer');
-    }
-    if (started.errorCode && started.state !== 'authorizing' && started.state !== 'signed-in') {
-      onFallback?.();
-    }
-  } catch {
-    onFallback?.();
-  }
 }

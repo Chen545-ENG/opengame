@@ -4,7 +4,7 @@ import { defaultCapabilities, findCapability, listCapabilitiesForChannel, type C
 import type { Model } from '../../../shared/gateway';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
-import { triggerLoginBonusSignIn } from './accountLogin';
+import { triggerLoginBonusSignIn } from './directSignIn';
 import { useAccountSummary } from './AccountSettings';
 import { capabilityScene, sceneDestination, studioScenes, supportsScene, type StudioDestination, type StudioScene } from './creativeStudios';
 import type { CreativePage } from './exploreTracking';
