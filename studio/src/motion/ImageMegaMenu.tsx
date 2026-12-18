@@ -2,20 +2,18 @@ import { useId, useMemo, useState, type ReactNode } from 'react';
 import { Button } from 'open-design-ui/button';
 import { defaultCapabilities, findCapability, listCapabilitiesForChannel, type CapabilityDefinition } from '../../../shared/capability-registry';
 import type { Model } from '../../../shared/gateway';
-import type { AccountSummary } from '../../../shared/provider-directory';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
+import { triggerLoginBonusSignIn } from './accountLogin';
 import { useAccountSummary } from './AccountSettings';
 import { capabilityScene, sceneDestination, studioScenes, supportsScene, type StudioDestination, type StudioScene } from './creativeStudios';
 import type { CreativePage } from './exploreTracking';
-import { gatewayRequest } from './gatewayClient';
 import { MEGA_MENU_DEMO_POSTERS } from './skillCoverMedia';
 import { editImageScene, generationMenuModels, imageModelBadge, imageScene, isFreeAfterSignInImageModel, type ModelFamily } from './imageMenuModels';
 import { newTrackingId } from './reporting';
 import { ModelAvatar } from './settingsPrimitives';
 import { trackMotion } from './tracking';
 import type { useMediaCatalog } from './useMediaCatalog';
-import { notifyProvidersChanged } from './useProviderDirectory';
 import lunarStill from './scene-art/lunar-shot-still.webp';
 import sofaCutout from './scene-art/sofa-cutout.webp';
 import speakerRoom from './scene-art/speaker-room.webp';
@@ -129,11 +127,12 @@ export function ImageMegaMenu({ catalog, destination, onNavigate, trackingPage =
 
   async function handleLoginBannerClick() {
     if (account?.state === 'authorizing') {
-      if (account.authorizationUrl && !account.syncing) {
-        window.open(account.authorizationUrl, '_blank', 'noopener,noreferrer');
-      } else {
-        openAccount?.();
-      }
+      await triggerLoginBonusSignIn({
+        account,
+        attribution: { hookId: 'header_signin', entryId: account.signInEntryId ?? newTrackingId() },
+        refreshAccount,
+        onFallback: openAccount,
+      });
       return;
     }
     const entryId = newTrackingId();
@@ -147,20 +146,12 @@ export function ImageMegaMenu({ catalog, destination, onNavigate, trackingPage =
     });
     setSigningIn(true);
     try {
-      const started = await gatewayRequest<AccountSummary>('settings/account/login', 'POST', {
-        hookId: 'header_signin',
-        entryId,
+      await triggerLoginBonusSignIn({
+        account,
+        attribution: { hookId: 'header_signin', entryId },
+        refreshAccount,
+        onFallback: openAccount,
       });
-      notifyProvidersChanged();
-      void refreshAccount(true);
-      if (started?.authorizationUrl && started.browserOpened === false) {
-        window.open(started.authorizationUrl, '_blank', 'noopener,noreferrer');
-      }
-      if (started?.errorCode && started.state !== 'authorizing' && started.state !== 'signed-in') {
-        openAccount?.();
-      }
-    } catch {
-      openAccount?.();
     } finally {
       setSigningIn(false);
     }

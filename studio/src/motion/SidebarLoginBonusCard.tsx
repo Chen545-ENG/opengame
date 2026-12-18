@@ -1,14 +1,12 @@
 import { useState, type MouseEvent } from 'react';
 import { Button } from 'open-design-ui/button';
-import type { AccountSummary } from '../../../shared/provider-directory';
 import { useI18n } from '../i18n/I18n';
 import { RemixIcon } from '../icons/RemixIcons';
+import { triggerLoginBonusSignIn } from './accountLogin';
 import { useAccountSummary } from './AccountSettings';
 import type { CreativePage } from './exploreTracking';
-import { gatewayRequest } from './gatewayClient';
 import { newTrackingId } from './reporting';
 import { trackMotion } from './tracking';
-import { notifyProvidersChanged } from './useProviderDirectory';
 import styles from './SidebarLoginBonusCard.module.css';
 
 export function SidebarLoginBonusCard({
@@ -27,16 +25,16 @@ export function SidebarLoginBonusCard({
 
   const authorizing = account?.state === 'authorizing';
   const syncing = Boolean(authorizing && account?.syncing);
-  const activationUrl = authorizing && !syncing ? account?.authorizationUrl : undefined;
 
   async function handleStart(event: MouseEvent) {
     const interactionMethod = event.detail === 0 ? 'keyboard' : 'pointer';
     if (authorizing) {
-      if (activationUrl) {
-        window.open(activationUrl, '_blank', 'noopener,noreferrer');
-      } else {
-        openAccount();
-      }
+      await triggerLoginBonusSignIn({
+        account,
+        attribution: { hookId: 'header_signin', entryId: account.signInEntryId ?? newTrackingId() },
+        refreshAccount,
+        onFallback: openAccount,
+      });
       return;
     }
     const entryId = newTrackingId();
@@ -50,20 +48,12 @@ export function SidebarLoginBonusCard({
     });
     setBusy(true);
     try {
-      const started = await gatewayRequest<AccountSummary>('settings/account/login', 'POST', {
-        hookId: 'header_signin',
-        entryId,
+      await triggerLoginBonusSignIn({
+        account,
+        attribution: { hookId: 'header_signin', entryId },
+        refreshAccount,
+        onFallback: openAccount,
       });
-      notifyProvidersChanged();
-      void refreshAccount(true);
-      if (started?.authorizationUrl && started.browserOpened === false) {
-        window.open(started.authorizationUrl, '_blank', 'noopener,noreferrer');
-      }
-      if (started?.errorCode && started.state !== 'authorizing' && started.state !== 'signed-in') {
-        openAccount();
-      }
-    } catch {
-      openAccount();
     } finally {
       setBusy(false);
     }

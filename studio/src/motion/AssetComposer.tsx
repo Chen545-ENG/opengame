@@ -1,6 +1,6 @@
 import { trackNb3GiftJob } from './nb3GiftRefresh';
 import { getPrivateSwrIdentity } from './swrCache';
-import { NB3_FLAGSHIP_MODEL, NB3_LITE_MODEL } from '../../../shared/signup-grant';
+import { NB3_FLAGSHIP_MODEL, NB3_LITE_MODEL, signupGrantState } from '../../../shared/signup-grant';
 import { Button } from 'open-design-ui/button';
 import * as tracking from './pageTracking';
 import { Tooltip } from "../components/ui/Tooltip";
@@ -27,7 +27,7 @@ import {
   hasPendingGuestStudioAutoSubmit,
   savePersistedStudioDraft,
 } from './authRecoveryStore';
-import { startAccountLogin } from './accountLogin';
+import { startAccountLogin, triggerLoginBonusSignIn } from './accountLogin';
 import { useIsKnownCloudGuest } from '../utils/cloudRuntime';
 import { isDesktopApp } from '../utils/platformHost';
 import { useAccountSummary } from './AccountSettings';
@@ -42,7 +42,6 @@ import {
   resolveGenerationParameters,
   validateGenerationOptions,
 } from '../../../shared/generation-options';
-import type { AccountSummary } from '../../../shared/provider-directory';
 import { notifyProvidersChanged } from './useProviderDirectory';
 import { useWorkspaceChrome } from './WorkspaceFrame';
 import { useMediaCatalog } from './useMediaCatalog';
@@ -1148,13 +1147,16 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
   const emeraldPrimary = isVideoSidebar || isDock;
   const signedInAccount = account?.state === 'signed-in';
   const freePlanAccount = signedInAccount && account?.plan?.trim().toLowerCase() === 'free';
+  const accountGrantState = signupGrantState(account?.signupGrant);
   const rawBalance = account?.balance != null ? String(account.balance).trim() : '';
   const numericBalance = rawBalance ? Number(rawBalance.replace(/[^0-9.-]/g, '')) : NaN;
   const lowTrialBalance = Boolean(
-    freePlanAccount
+    signedInAccount
     && !account?.billingUnavailable
-    && Number.isFinite(numericBalance)
-    && numericBalance <= 0.03,
+    && (
+      (accountGrantState === 'active' && Number(account?.signupGrant?.remainingUsd) <= 0.03)
+      || (accountGrantState === 'unknown' && freePlanAccount && Number.isFinite(numericBalance) && numericBalance > 0 && numericBalance <= 0.03)
+    ),
   );
   const showTrialLowUpgrade = Boolean(textToImageScene && lowTrialBalance);
   const openTrialUpgrade = async () => {
@@ -1211,12 +1213,14 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
   ) : null;
   const imageLoginCta = Boolean(textToImageScene && accountPrompt === 'sign-in' && !selected);
   const startImageSignIn = async () => {
+    const fallback = openAccountSettings ?? openModelSettings;
     if (account?.state === 'authorizing') {
-      if (account.authorizationUrl && !account.syncing) {
-        window.open(account.authorizationUrl, '_blank', 'noopener,noreferrer');
-      } else {
-        (openAccountSettings ?? openModelSettings)();
-      }
+      await triggerLoginBonusSignIn({
+        account,
+        attribution: { hookId: 'studio_generate', entryId: account.signInEntryId ?? tracking.newTrackingId(), studioId: effectiveStudioId, modality: draft.modality },
+        refreshAccount,
+        onFallback: fallback,
+      });
       return;
     }
     const entryId = tracking.newTrackingId();
@@ -1224,22 +1228,17 @@ export function AssetComposer({ active, studio, composerLayout, dockHeader, dock
     send('ui_click', { page_name: trackingPage, area: 'asset_create', element: 'sign_in', hook_id: 'studio_generate', entry_id: entryId, studio_id: effectiveStudioId, modality: draft.modality });
     setSignInBusy(true);
     try {
-      const started = await gatewayRequest<AccountSummary>('settings/account/login', 'POST', {
-        hookId: 'studio_generate',
-        entryId,
-        studioId: effectiveStudioId,
-        modality: draft.modality,
+      await triggerLoginBonusSignIn({
+        account,
+        attribution: {
+          hookId: 'studio_generate',
+          entryId,
+          studioId: effectiveStudioId,
+          modality: draft.modality,
+        },
+        refreshAccount,
+        onFallback: fallback,
       });
-      notifyProvidersChanged();
-      void refreshAccount(true);
-      if (started?.authorizationUrl && started.browserOpened === false) {
-        window.open(started.authorizationUrl, '_blank', 'noopener,noreferrer');
-      }
-      if (started?.errorCode && started.state !== 'authorizing' && started.state !== 'signed-in') {
-        (openAccountSettings ?? openModelSettings)();
-      }
-    } catch {
-      (openAccountSettings ?? openModelSettings)();
     } finally {
       if (mounted.current) setSignInBusy(false);
     }

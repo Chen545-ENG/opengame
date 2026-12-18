@@ -7,6 +7,69 @@
   --motion-floating-backdrop: none;
   --motion-dialog-scrim: var(--motion-overlay);
   --motion-dialog-backdrop: none;
+  /* Shared brand-tinted campaign surfaces (floating bonus card, menu banner, and low-credit bar). */
+  --motion-campaign-surface-bg:
+    radial-gradient(
+      125% 78% at 50% 108%,
+      color-mix(in srgb, var(--motion-brand) 34%, transparent) 0%,
+      color-mix(in srgb, var(--motion-brand) 12%, transparent) 46%,
+      transparent 74%
+    ) padding-box,
+    radial-gradient(
+      100% 50% at 50% 0%,
+      color-mix(in srgb, var(--motion-brand) 10%, transparent) 0%,
+      transparent 65%
+    ) padding-box,
+    linear-gradient(180deg, var(--motion-inset) 0%, var(--motion-bg) 100%) padding-box,
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--motion-brand) 18%, var(--motion-border)) 0%,
+      color-mix(in srgb, var(--motion-brand) 34%, transparent) 55%,
+      color-mix(in srgb, var(--motion-brand) 60%, transparent) 100%
+    ) border-box;
+  --motion-campaign-surface-shadow:
+    inset 0 -10px 24px -4px color-mix(in srgb, var(--motion-brand) 32%, transparent),
+    inset 0 -1px 8px color-mix(in srgb, var(--motion-brand) 34%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--motion-strong) 8%, transparent),
+    var(--motion-shadow-md);
+  --motion-campaign-banner-bg:
+    radial-gradient(
+      95% 80% at 50% 115%,
+      color-mix(in srgb, var(--motion-brand) 19%, transparent) 0%,
+      transparent 66%
+    ) padding-box,
+    linear-gradient(var(--motion-bg), var(--motion-bg)) padding-box,
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--motion-brand) 11%, transparent) 0%,
+      color-mix(in srgb, var(--motion-brand) 20%, transparent) 55%,
+      color-mix(in srgb, var(--motion-brand) 34%, transparent) 100%
+    ) border-box;
+  --motion-campaign-banner-shadow:
+    inset 0 -4px 12px -4px color-mix(in srgb, var(--motion-brand) 19%, transparent),
+    inset 0 -1px 4px color-mix(in srgb, var(--motion-brand) 16%, transparent);
+  --motion-campaign-bar-bg:
+    linear-gradient(var(--motion-bg), var(--motion-bg)) padding-box,
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--motion-brand) 10%, transparent) 0%,
+      color-mix(in srgb, var(--motion-brand) 22%, transparent) 55%,
+      color-mix(in srgb, var(--motion-brand) 42%, transparent) 100%
+    ) border-box;
+  --motion-campaign-bar-shadow:
+    inset 0 -1px 18px color-mix(in srgb, var(--motion-brand) 20%, transparent),
+    inset 0 0 6px color-mix(in srgb, var(--motion-brand) 14%, transparent);
+  --motion-campaign-bar-hover-bg:
+    linear-gradient(var(--motion-bg), var(--motion-bg)) padding-box,
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--motion-brand) 16%, transparent) 0%,
+      color-mix(in srgb, var(--motion-brand) 34%, transparent) 55%,
+      color-mix(in srgb, var(--motion-brand) 58%, transparent) 100%
+    ) border-box;
+  --motion-campaign-bar-hover-shadow:
+    inset 0 -1px 22px color-mix(in srgb, var(--motion-brand) 28%, transparent),
+    inset 0 0 8px color-mix(in srgb, var(--motion-brand) 20%, transparent);
 }
 /* Base UI portals and standalone dialogs keep their original light surfaces.
    Scope the dark fill to the outer panel, leaving fields and tooltips alone. */

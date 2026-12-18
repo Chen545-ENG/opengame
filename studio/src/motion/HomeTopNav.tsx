@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from 'open-design-ui/button';
 import { creativeStudios, type CreativeStudio, type MediaStudio } from '../../../shared/studio-catalog';
@@ -165,19 +165,30 @@ export function HomeTopNav({
   const positionedRef = useRef(false);
   const [hasIndicator, setHasIndicator] = useState(false);
   const imageTriggerRef = useRef<HTMLButtonElement>(null);
+  const imageMenuRef = useRef<HTMLDivElement>(null);
   const imageMenuTimerRef = useRef<number | null>(null);
+  const focusFirstMenuItemRef = useRef(false);
+  const lastImagePointerTypeRef = useRef<string>('');
+  const imageMenuId = useId();
   const [imageMenuOpen, setImageMenuOpen] = useState(false);
   const [imageMenuPos, setImageMenuPos] = useState<{ left: number; top: number } | null>(null);
   const imageCatalog = useMediaCatalog(imageMenuOpen);
 
-  const clearImageMenuTimer = () => {
+  const clearImageMenuTimer = useCallback(() => {
     if (imageMenuTimerRef.current !== null) {
       window.clearTimeout(imageMenuTimerRef.current);
       imageMenuTimerRef.current = null;
     }
-  };
+  }, []);
 
-  const openImageMenu = () => {
+  const closeImageMenu = useCallback((restoreFocus = false) => {
+    clearImageMenuTimer();
+    focusFirstMenuItemRef.current = false;
+    setImageMenuOpen(false);
+    if (restoreFocus) imageTriggerRef.current?.focus();
+  }, [clearImageMenuTimer]);
+
+  const openImageMenu = useCallback((focusFirst = false) => {
     clearImageMenuTimer();
     const rect = imageTriggerRef.current?.getBoundingClientRect();
     if (rect) {
@@ -186,19 +197,50 @@ export function HomeTopNav({
       const clampedLeft = Math.max(12, Math.min(centeredLeft, window.innerWidth - panelWidth - 12));
       setImageMenuPos({ left: Math.round(clampedLeft), top: Math.round(rect.bottom + 8) });
     }
+    focusFirstMenuItemRef.current = focusFirst;
     setImageMenuOpen(true);
-  };
+  }, [clearImageMenuTimer]);
 
-  const scheduleCloseImageMenu = () => {
+  const scheduleCloseImageMenu = useCallback(() => {
     clearImageMenuTimer();
     imageMenuTimerRef.current = window.setTimeout(() => {
       setImageMenuOpen(false);
       imageMenuTimerRef.current = null;
     }, 150);
-  };
+  }, [clearImageMenuTimer]);
 
-  useEffect(() => () => clearImageMenuTimer(), []);
+  useEffect(() => () => clearImageMenuTimer(), [clearImageMenuTimer]);
   useEffect(() => { setImageMenuOpen(false); }, [pathname]);
+  useEffect(() => {
+    if (!imageMenuOpen) return;
+    if (focusFirstMenuItemRef.current) {
+      focusFirstMenuItemRef.current = false;
+      window.requestAnimationFrame(() => {
+        const panel = imageMenuRef.current;
+        if (!panel) return;
+        const firstFocusable = panel.querySelector<HTMLElement>('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
+        (firstFocusable ?? panel).focus();
+      });
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeImageMenu(true);
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (imageTriggerRef.current?.contains(target) || imageMenuRef.current?.contains(target)) return;
+      closeImageMenu(false);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  }, [imageMenuOpen, closeImageMenu]);
 
   useLayoutEffect(() => {
     const nav = navRef.current;
@@ -303,12 +345,27 @@ export function HomeTopNav({
           type="button"
           className="om-home-topnav-link"
           aria-current={onImage ? 'page' : undefined}
+          aria-haspopup="true"
+          aria-controls={imageMenuOpen ? imageMenuId : undefined}
           aria-expanded={imageMenuOpen}
-          onPointerEnter={openImageMenu}
-          onPointerLeave={scheduleCloseImageMenu}
+          onPointerEnter={event => { if (event.pointerType === 'mouse') openImageMenu(); }}
+          onPointerLeave={event => { if (event.pointerType === 'mouse') scheduleCloseImageMenu(); }}
+          onPointerDown={event => { lastImagePointerTypeRef.current = event.pointerType; }}
+          onKeyDown={event => {
+            if (event.key === 'ArrowDown') {
+              event.preventDefault();
+              openImageMenu(true);
+            } else if (event.key === 'Escape' && imageMenuOpen) {
+              event.preventDefault();
+              closeImageMenu(true);
+            }
+          }}
           onClick={() => {
-            clearImageMenuTimer();
-            setImageMenuOpen(false);
+            if (lastImagePointerTypeRef.current === 'touch' && !imageMenuOpen) {
+              openImageMenu();
+              return;
+            }
+            closeImageMenu(false);
             click('nav_media', 'image');
             onNavigate(mediaNavDestination('image', destination));
           }}
@@ -418,10 +475,21 @@ export function HomeTopNav({
       </div>
       {imageMenuOpen && imageMenuPos && typeof document !== 'undefined' && createPortal(
         <div
+          ref={imageMenuRef}
+          id={imageMenuId}
+          role="region"
+          aria-label={t('Image')}
+          tabIndex={-1}
           className="om-selection-panel om-media-mega-menu om-home-topnav-mega"
           style={{ left: `${imageMenuPos.left}px`, top: `${imageMenuPos.top}px` }}
-          onPointerEnter={clearImageMenuTimer}
-          onPointerLeave={scheduleCloseImageMenu}
+          onPointerEnter={event => { if (event.pointerType === 'mouse') clearImageMenuTimer(); }}
+          onPointerLeave={event => { if (event.pointerType === 'mouse') scheduleCloseImageMenu(); }}
+          onKeyDown={event => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              closeImageMenu(true);
+            }
+          }}
         >
           <Suspense fallback={null}>
             <LazyTopNavImageMegaMenu

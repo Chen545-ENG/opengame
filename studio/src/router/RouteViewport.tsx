@@ -839,8 +839,7 @@ export function RouteViewport({
               openConnections={entry => openSettings('mcp', entry)}
               mcp={mcpPage}
               providerId={page.provider}
-              onProviderChange={provider => navigatePage({ provider })}
-              onOpenImageStudio={() => openStudio(mediaEditorDestination('text-to-image'))}
+              onProviderChange={provider => navigatePage({ provider })} onOpenImageStudio={() => openStudio(mediaEditorDestination('text-to-image'))}
             />
           </SettingsSurfaceBoundary>
         )

@@ -2,7 +2,7 @@ import { imageResolutionCapForPlan, type ResolutionTier } from '../../../shared/
 import { takeBillingAccountRefresh } from './billingReturn';
 import { motionLaneEnabled, redirectAfterLogout } from '../utils/motionLane';
 import type { CloudAccountSummary, CloudSummaryApiResponse } from './cloudAccountTypes';
-import { parseSignupGrant } from '../../../shared/signup-grant';
+import { parseSignupGrant, signupGrantState } from '../../../shared/signup-grant';
 import {
   dispatchCloudSignOutAccountChanged,
   hasDocumentCloudAuthMeta,
@@ -1121,7 +1121,15 @@ export function AccountSettings({ subscription = false, openProviders, onHome, o
   const plan = upgradePlan(account);
   const rawBalance = account?.balance != null ? String(account.balance).trim() : '';
   const numericBalance = rawBalance ? Number(rawBalance.replace(/[^0-9.-]/g, '')) : NaN;
-  const hasAvailableBalance = signedIn && Number.isFinite(numericBalance) && numericBalance > 0;
+  const grantState = signupGrantState(account?.signupGrant);
+  const hasActiveTrialCredit = Boolean(
+    signedIn
+    && !account?.billingUnavailable
+    && (
+      grantState === 'active'
+      || (grantState === 'unknown' && account?.plan?.trim().toLowerCase() === 'free' && Number.isFinite(numericBalance) && numericBalance > 0)
+    ),
+  );
   const displayBalance = signedIn && rawBalance
     ? (rawBalance.startsWith('$') ? rawBalance : Number.isFinite(numericBalance) ? `$${numericBalance.toFixed(2)}` : `$${rawBalance}`)
     : '—';
@@ -1133,13 +1141,16 @@ export function AccountSettings({ subscription = false, openProviders, onHome, o
     }
     writeWorkspaceHistory(new URL('/create/text-to-image', location.href));
   };
-  const handleTopUp = async () => {
+  const openBillingDestination = async (billing: 'plan' | 'recharge') => {
     if (topUpOpening) return;
     const entryId = tracking.newTrackingId();
-    tracking.reportSettingsClick('account', 'view_plans', { hook_id: 'settings_subscription', entry_id: entryId });
+    tracking.reportSettingsClick('account', billing === 'recharge' ? 'open_balance' : 'view_plans', {
+      hook_id: 'settings_subscription',
+      entry_id: entryId,
+    });
     setTopUpOpening(true);
     try {
-      await openPlansDialogWith({ hookId: 'settings_subscription', entryId });
+      await openPlansDialogWith({ hookId: 'settings_subscription', entryId, billing });
     } catch {
       const fallbackUrl = campaignPricingUrl(locale, productCampaignSource('header_pricing'), entryId, { studioId: 'settings', modality: 'all' });
       await openExternalUrl(fallbackUrl).catch(() => {
@@ -1149,6 +1160,8 @@ export function AccountSettings({ subscription = false, openProviders, onHome, o
       setTopUpOpening(false);
     }
   };
+  const handleUpgrade = () => openBillingDestination('plan');
+  const handleTopUp = () => openBillingDestination('recharge');
   const name = account?.user?.name?.trim(), email = account?.user?.email, named = Boolean(name) && name!.toLowerCase() !== email?.toLowerCase();
   const showGuestAvatar = !signedIn;
   const accountKey = `${account?.userId ?? email ?? ''}:${account?.activeWorkspace?.id ?? ''}`;
@@ -1202,7 +1215,7 @@ export function AccountSettings({ subscription = false, openProviders, onHome, o
                   data-primary
                   data-testid="subscription-upgrade-btn"
                   disabled={topUpOpening}
-                  onClick={() => void handleTopUp()}
+                  onClick={() => void handleUpgrade()}
                 >
                   <span>{t('Go to upgrade')}</span>
                   <RemixIcon name="external-link-line" size={14} />
@@ -1229,7 +1242,7 @@ export function AccountSettings({ subscription = false, openProviders, onHome, o
                   <RemixIcon name="external-link-line" size={14} />
                 </Button>
               </div>
-              {hasAvailableBalance && (
+              {hasActiveTrialCredit && (
                 <Button
                   variant="plain"
                   type="button"

@@ -605,22 +605,8 @@
   padding: var(--motion-space-8) var(--motion-space-10) var(--motion-space-8) var(--motion-space-14);
   border: 1px solid transparent;
   border-radius: var(--motion-radius-lg);
-  background:
-    radial-gradient(
-      95% 80% at 50% 115%,
-      color-mix(in srgb, var(--motion-brand) 19%, transparent) 0%,
-      transparent 66%
-    ) padding-box,
-    linear-gradient(var(--motion-bg), var(--motion-bg)) padding-box,
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--motion-brand) 11%, transparent) 0%,
-      color-mix(in srgb, var(--motion-brand) 20%, transparent) 55%,
-      color-mix(in srgb, var(--motion-brand) 34%, transparent) 100%
-    ) border-box;
-  box-shadow:
-    inset 0 -4px 12px -4px color-mix(in srgb, var(--motion-brand) 19%, transparent),
-    inset 0 -1px 4px color-mix(in srgb, var(--motion-brand) 16%, transparent);
+  background: var(--motion-campaign-banner-bg);
+  box-shadow: var(--motion-campaign-banner-shadow);
 }
 .om-image-mega-bonus-text {
   display: flex;

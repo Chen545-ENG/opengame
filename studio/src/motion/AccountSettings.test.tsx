@@ -1396,3 +1396,45 @@ it('refreshes billing on a Studio return and keeps previously armed drafts manua
     vi.unstubAllGlobals();
   }
 });
+
+it('shows the trial-credit image CTA only for active trial grants and hides it for paid balances', async () => {
+  const paid = await open({ state: 'signed-in', plan: 'plus', balance: '75.00', signupGrant: null }, 'en', 'subscription');
+  expect(paid.querySelector('[data-testid="subscription-login-bonus-cta"]')).toBeNull();
+
+  const exhausted = await open({
+    state: 'signed-in',
+    plan: 'free',
+    balance: '0.00',
+    signupGrant: { status: 'exhausted', remainingUsd: '0', expiresAt: '2099-01-01T00:00:00Z', allowedModels: ['gpt-image-2.6-flare'] },
+  }, 'en', 'subscription');
+  expect(exhausted.querySelector('[data-testid="subscription-login-bonus-cta"]')).toBeNull();
+
+  const active = await open({
+    state: 'signed-in',
+    plan: 'free',
+    balance: '0.10',
+    signupGrant: { status: 'active', remainingUsd: '0.10', expiresAt: '2099-01-01T00:00:00Z', allowedModels: ['gpt-image-2.6-flare'] },
+  }, 'en', 'subscription');
+  expect(active.querySelector('[data-testid="subscription-login-bonus-cta"]')).not.toBeNull();
+});
+
+it('routes Go to top up to recharge billing and Go to upgrade to plan billing', async () => {
+  const page = await open({ state: 'signed-in', plan: 'free', balance: '0.10' }, 'en', 'subscription');
+  hooks.request.mockImplementation(async (route: string) => route === 'settings/account/subscription' ? { opened: true } : hooks.account);
+  hooks.request.mockClear();
+
+  await act(async () => page.querySelector<HTMLButtonElement>('[data-testid="subscription-topup-btn"]')!.click());
+  expect(hooks.request).toHaveBeenCalledWith(
+    'settings/account/subscription',
+    'POST',
+    expect.objectContaining({ hookId: 'settings_subscription', billing: 'recharge' }),
+  );
+
+  hooks.request.mockClear();
+  await act(async () => page.querySelector<HTMLButtonElement>('[data-testid="subscription-upgrade-btn"]')!.click());
+  expect(hooks.request).toHaveBeenCalledWith(
+    'settings/account/subscription',
+    'POST',
+    expect.objectContaining({ hookId: 'settings_subscription', billing: 'plan' }),
+  );
+});
